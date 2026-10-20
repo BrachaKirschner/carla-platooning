@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "platoon"
+version = "0.1.0"
+description = "Cooperative truck platooning control and evaluation in CARLA"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.24",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# Parquet telemetry for the Phase 6 batch sweeps, plus analysis tooling.
+analysis = ["pandas>=2.0", "pyarrow>=14.0", "scipy>=1.10", "matplotlib>=3.7"]
+dev = ["pytest>=7.0", "mypy>=1.5", "ruff>=0.1"]
+# The CARLA client is intentionally NOT a hard dependency: it is a
+# platform-specific, version-pinned wheel, and the whole codebase is designed
+# to import, test and validate without it.
+carla = ["carla==0.9.15"]
+
+# No console_scripts: the entry points live in scripts/, which is deliberately
+# outside the installable package (they are experiment drivers, not library
+# API). Run them directly, e.g. `python scripts/run_phase1.py`.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+
+[tool.ruff]
+line-length = 95
+target-version = "py310"
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+# The CARLA client ships no type stubs.
+ignore_missing_imports = true

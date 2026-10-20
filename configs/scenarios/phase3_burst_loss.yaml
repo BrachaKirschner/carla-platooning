@@ -1,0 +1,26 @@
+# Phase 3 robustness: heavy bursty packet loss without a total outage.
+#
+# Bursty loss is what real radios do, and it is far harder for an estimator
+# than the same average rate of independent loss: one burst of ten at 10 Hz is
+# a 1 s blackout. This scenario sits deliberately near the boundary where the
+# link is usable but unreliable, which is where the DEGRADED logic must neither
+# chatter nor fail to engage.
+
+includes: [phase3_steady_cruise.yaml]
+
+experiment:
+  name: phase3_burst_loss
+  description: >-
+    30% packet loss in bursts of 5. Tests that the degraded-mode hysteresis
+    neither oscillates on transient losses nor misses a sustained one.
+  scenario: burst_loss
+  tags: [phase3, v2v, degradation]
+
+v2v:
+  dropout_probability: 0.30
+  burst_loss_length: 5
+  latency_mean_s: 0.08
+  latency_jitter_s: 0.03
+
+simulation:
+  max_ticks: 2000

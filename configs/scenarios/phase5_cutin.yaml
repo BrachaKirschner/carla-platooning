@@ -1,0 +1,35 @@
+# Phase 5: a foreign vehicle takes the gap.
+#
+#   python scripts/run_phase5.py --offline --config configs/scenarios/phase5_cutin.yaml
+#
+# The manoeuvre that breaks the "predecessor" assumption every previous phase
+# relied on. Three subsystems must agree about which vehicle is now ahead: the
+# associator re-targets, the fusion cross-check flags the identity mismatch,
+# and the FSM opens a gap it did not plan for.
+
+includes: [phase5_fsm_cruise.yaml]
+
+experiment:
+  name: phase5_cutin
+  description: >-
+    A third vehicle merges into the gap ahead of follower 1. Measures detection
+    latency, the CUTIN_RESPONSE transition, the minimum gap reached, and
+    whether the platoon recovers.
+  scenario: cutin
+  tags: [phase5, cutin, safety]
+
+platoon:
+  size: 4
+
+cutin:
+  enabled: true
+  target_index: 1
+  spawn_time_s: 25.0
+  merge_delay_s: 3.0
+  merge_duration_s: 4.0
+  lane_offset_m: 3.5
+  longitudinal_offset_m: 12.0
+  speed_kmh: 80.0
+
+simulation:
+  max_ticks: 2400          # 120 s

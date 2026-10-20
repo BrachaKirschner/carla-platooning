@@ -1,0 +1,21 @@
+{
+  "a_max_0": 2.801,
+  "specific_power": 24.1839,
+  "roll_c0": 0.19997,
+  "drag_c2": 0.0008023,
+  "brake_authority": 7.0075,
+  "metadata": {
+    "created": "2026-07-26T17:54:57.350434+00:00",
+    "offline": true,
+    "blueprint": "vehicle.carlamotors.firetruck",
+    "map": "Town04",
+    "samples": {
+      "coast": 890,
+      "throttle": 1190,
+      "brake": 422,
+      "holdout": 1155
+    },
+    "validation_rms_ms2": 0.00288,
+    "default_rms_ms2": 0.20663
+  }
+}

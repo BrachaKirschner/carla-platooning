@@ -1,0 +1,29 @@
+# Phase 5: leader emergency braking.
+#
+# The headline safety scenario from the project brief. Measures reaction time,
+# minimum gap, minimum TTC and whether the disturbance is survivable at every
+# platoon position. The leader's jerk limit is deliberately BYPASSED for the
+# "brake" profile -- this input is meant to be hard.
+
+includes: [phase5_fsm_cruise.yaml]
+
+experiment:
+  name: phase5_emergency_brake
+  description: >-
+    Leader decelerates at 4 m/s^2 from cruise. Exercises the EMERGENCY_BRAKE
+    state, the constant-deceleration TTC governor, and the reaction-time KPI.
+  scenario: emergency_braking
+  tags: [phase5, safety, emergency]
+
+platoon:
+  size: 4
+
+leader:
+  profile: brake
+  cruise_speed_kmh: 80.0
+  event_time_s: 25.0
+  brake_decel: 4.0
+  brake_duration_s: 5.0
+
+simulation:
+  max_ticks: 1600

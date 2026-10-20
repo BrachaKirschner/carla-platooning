@@ -1,0 +1,45 @@
+# Phase 1 string-stability preview: sinusoidal leader excitation.
+#
+# The headline Phase 6 experiment in embryo. The amplitude of the spacing
+# error is compared between consecutive followers; a ratio below 1 means
+# disturbances decay down the string. With PID and no V2V feedforward at short
+# headway the ratio is expected to EXCEED 1 -- that is the baseline the CACC
+# result in Phase 4 is measured against, and it is a finding, not a failure.
+
+includes: [phase1_steady_cruise.yaml]
+
+experiment:
+  name: phase1_sine_excitation
+  description: >-
+    Sinusoidal leader speed perturbation. Establishes the sensor-only PID
+    string-stability baseline prior to the CACC comparison.
+  scenario: sine_excitation
+  tags: [phase1, string_stability, baseline]
+
+platoon:
+  size: 4                  # more positions gives a better view of propagation
+
+leader:
+  # The string-stability measurement needs an EXACT velocity trajectory: the
+  # error gain is a ratio of amplitudes at one frequency, so any attenuation or
+  # phase lag in realising the excitation changes the result. The Traffic
+  # Manager tracks a desired speed with its own lag, so this scenario keeps the
+  # project's own longitudinal control for the leader.
+  #
+  # Consequence on real CARLA: with autopilot off the leader also steers
+  # itself, which is the weakest part of the stack (docs/development/PHASE7.md A6/A7).
+  # Prefer a long straight stretch for this scenario.
+  use_autopilot: false
+  profile: sine
+  cruise_speed_kmh: 80.0
+  event_time_s: 15.0
+  # Sized so the excitation demands only ~0.47 m/s^2 of peak acceleration,
+  # leaving the followers ample authority to correct spacing error. An 8 km/h
+  # / 10 s excitation demands 1.40 m/s^2 -- 93% of the comfort budget -- and
+  # the resulting divergence measures actuator saturation, not string
+  # stability. The config schema now rejects that case outright.
+  sine_amplitude_kmh: 4.0
+  sine_period_s: 15.0      # 300 samples per period at 20 Hz
+
+simulation:
+  max_ticks: 2400          # 120 s -> ~10 excitation periods

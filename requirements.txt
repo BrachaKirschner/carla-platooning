@@ -1,0 +1,17 @@
+# Core runtime dependencies
+numpy>=1.24
+pyyaml>=6.0
+
+# Optional: Parquet telemetry and analysis (Phase 6)
+# pandas>=2.0
+# pyarrow>=14.0
+# scipy>=1.10
+# matplotlib>=3.7
+
+# Optional: development
+# pytest>=7.0
+
+# CARLA client -- install the version matching your simulator build.
+# Deliberately not pinned here: it is platform-specific, and the codebase
+# imports, tests and validates without it.
+# carla==0.9.15

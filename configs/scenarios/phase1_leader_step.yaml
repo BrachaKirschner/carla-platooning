@@ -1,0 +1,22 @@
+# Phase 1 disturbance response: leader steps down from 80 to 60 km/h.
+# Exercises the peak-gap-error and comfort criteria, and is the first
+# qualitative look at how a disturbance propagates down the string.
+
+includes: [phase1_steady_cruise.yaml]
+
+experiment:
+  name: phase1_leader_step
+  description: >-
+    Leader performs a step speed reduction at t = 25 s. Measures peak gap
+    error, overshoot and settling time at each platoon position.
+  scenario: leader_step
+  tags: [phase1, disturbance]
+
+leader:
+  profile: step
+  cruise_speed_kmh: 80.0
+  event_time_s: 25.0
+  step_speed_kmh: 60.0
+
+simulation:
+  max_ticks: 2000          # 100 s

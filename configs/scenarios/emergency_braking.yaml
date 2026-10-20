@@ -1,0 +1,49 @@
+# Emergency-braking scenario overlay.
+#
+# Demonstrates the intended pattern: inherit the baseline, then override only
+# the keys this scenario changes. Everything else -- and therefore the meaning
+# of the results -- stays identical to every other experiment.
+#
+#   python scripts/run_phase0_smoke.py --config configs/scenarios/emergency_braking.yaml
+
+includes: [../default.yaml]
+
+# TWO KNOWN DEFECTS IN THIS FILE, both left in place deliberately for now.
+#
+# 1. The leader never brakes. The description below says "hard deceleration
+#    from cruise", and experiment.scenario says emergency_braking, but the
+#    manoeuvre is chosen by leader.profile -- which is not set here, so it
+#    inherits "constant". experiment.scenario is an inert label (see
+#    ExperimentConfig.scenario). This file therefore measures steady cruise.
+#    configs/scenarios/phase5_emergency_brake.yaml is the one that actually
+#    performs the manoeuvre.
+#
+# 2. It runs with NO safety governor. Every other scenario inherits
+#    safety_monitor: ttc via phase1_steady_cruise.yaml; this file and
+#    v2v_degradation.yaml include ../default.yaml directly and so pick up
+#    passthrough -- which default.yaml documents as the Phase 6 "no governor"
+#    CONTROL CONDITION, not a setting to acquire by accident.
+#
+# Not yet corrected because this scenario is currently FAILING on real CARLA
+# with a rear-end collision (min_gap -1.41 m, peak jerk 1480 m/s^3 -- 74 m/s^2
+# of acceleration change in one tick). A CACC platoon holding station behind a
+# constant-speed leader must not need a governor to avoid its predecessor, so
+# enabling one here would hide the fault rather than fix it. Diagnose the
+# control fault from the run telemetry first, then restore both settings.
+
+experiment:
+  name: emergency_braking
+  description: >-
+    Leader performs a hard deceleration from cruise. Measures reaction time,
+    minimum gap, minimum TTC and the propagation of the disturbance down the
+    platoon (string stability under a step input).
+  scenario: emergency_braking
+  repetitions: 5              # results reported as mean +/- CI, never a single run
+  tags: [scenario, safety, string_stability]
+
+platoon:
+  size: 4
+  initial_speed_kmh: 80.0     # start at cruise; the transient from rest is irrelevant
+
+simulation:
+  max_ticks: 1200             # 60 s at 20 Hz

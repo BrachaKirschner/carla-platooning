@@ -1,0 +1,35 @@
+# Phase 3 baseline: radar + V2V fusion at steady cruise.
+#
+#   python scripts/run_phase3.py --offline
+#
+# Identical to phase2_steady_cruise except for the estimator and the
+# feedforward gain. Holding everything else fixed keeps the difference
+# attributable to the communication link alone.
+
+includes: [phase2_steady_cruise.yaml]
+
+experiment:
+  name: phase3_steady_cruise
+  description: >-
+    Radar supplies spacing; V2V supplies the predecessor's acceleration, which
+    radar cannot measure. Validates the time alignment and scores the fused
+    estimate against ground truth.
+  scenario: steady_cruise
+  tags: [phase3, v2v, fusion]
+
+estimation:
+  estimator: fused
+
+v2v:
+  enabled: true
+  send_rate_hz: 10.0
+  latency_mean_s: 0.05
+  latency_jitter_s: 0.01
+  dropout_probability: 0.0
+  topology: leader_predecessor
+
+control:
+  longitudinal:
+    # The feedforward finally has a source. This is the term that makes short
+    # headway string stable, and Phase 4 quantifies exactly what it buys.
+    kff: 0.55

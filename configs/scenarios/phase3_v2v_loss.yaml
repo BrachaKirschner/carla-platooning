@@ -1,0 +1,26 @@
+# Phase 3 robustness: a total V2V blackout mid-run.
+#
+#   python scripts/run_phase3.py --offline --config configs/scenarios/phase3_v2v_loss.yaml \
+#       --outage 40 70
+#
+# The scenario the DEGRADED headway exists for. Without the feedforward the
+# platoon is not string stable at 0.6 s, so the correct response is to widen
+# the gap rather than to continue and hope. The run checks that the transition
+# itself is comfortable and that the gap never becomes unsafe.
+
+includes: [phase3_steady_cruise.yaml]
+
+experiment:
+  name: phase3_v2v_loss
+  description: >-
+    Total link outage injected mid-run. Measures the degraded-headway
+    transition, the gap held without communication, and the recovery.
+  scenario: v2v_loss
+  tags: [phase3, v2v, degradation, safety]
+
+simulation:
+  max_ticks: 2000          # 100 s
+
+spacing:
+  time_headway_s: 0.6
+  degraded_time_headway_s: 1.4

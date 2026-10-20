@@ -1,0 +1,32 @@
+# Phase 2 baseline: the Phase 1 controller driven by MEASURED state.
+#
+#   python scripts/run_phase2.py --offline
+#
+# Identical to phase1_steady_cruise except that the estimator is fed by radar
+# and IMU instead of ground truth. Keeping everything else fixed is what makes
+# the difference between the two runs attributable to perception alone.
+
+includes: [phase1_steady_cruise.yaml]
+
+experiment:
+  name: phase2_steady_cruise
+  description: >-
+    Radar-driven gap regulation. Measures estimator error against ground truth
+    and the cost that measurement noise imposes on the Phase 1 KPIs.
+  scenario: steady_cruise
+  tags: [phase2, perception, radar]
+
+estimation:
+  estimator: sensor
+
+sensors:
+  radar:
+    enabled: true
+    horizontal_fov_deg: 15.0
+    vertical_fov_deg: 5.0
+    range_m: 120.0
+    location: [2.5, 0.0, 1.0]
+  imu:
+    enabled: true
+  gnss:
+    enabled: true

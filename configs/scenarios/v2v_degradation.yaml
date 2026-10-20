@@ -1,0 +1,26 @@
+# V2V degradation sweep overlay.
+#
+# The headline robustness experiment: how far can the communication link
+# degrade before cooperative following must fall back to sensor-only ACC?
+# The sweep runner varies dropout_probability and latency_mean_s across runs.
+
+includes: [../default.yaml]
+
+experiment:
+  name: v2v_degradation
+  description: >-
+    Sweeps V2V dropout and latency to locate the boundary at which the CACC
+    feedforward stops providing a string-stability benefit and DEGRADED mode
+    should engage.
+  scenario: v2v_degradation
+  repetitions: 5
+  tags: [sweep, v2v, robustness]
+
+v2v:
+  dropout_probability: 0.20
+  burst_loss_length: 3        # bursty loss, as real radios behave
+  latency_mean_s: 0.10
+  latency_jitter_s: 0.03
+
+simulation:
+  max_ticks: 2400             # 120 s
