@@ -47,7 +47,7 @@ On the current baseline the expected totals are:
 
 | Check | Expected |
 |---|---:|
-| automated tests | 386/386 |
+| automated tests | 387/387 |
 | verification claims | 35/35 |
 
 Runtime depends on the machine and is normally several minutes.

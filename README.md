@@ -118,9 +118,14 @@ python tests/run_tests.py
 python scripts/verify_all.py
 ```
 
-The current offline baseline is 386 passing tests and 35 reproduced verification
+The current offline baseline is 387 passing tests and 35 reproduced verification
 claims. Full commands, expected output, seeds, and live-CARLA notes are in
 [docs/REPRODUCE.md](docs/REPRODUCE.md).
+
+The compact-gap follow-up is documented in
+[docs/COMPACT_GAP_STUDY.md](docs/COMPACT_GAP_STUDY.md). A 15.2 m candidate
+passed nominal following and V2V loss but failed the live cut-in safety case,
+so the validated 21.3 m default was retained.
 
 Each run writes:
 

@@ -41,6 +41,20 @@ def _offline_context():
     return using_carla_module(fake_carla)
 
 
+def _collision_criterion(summary: dict) -> Tuple[bool, str]:
+    """Combine collision-sensor evidence with the geometric clearance guard."""
+    collision_indices = summary.get("collisions", [])
+    minimum_clearance = min(
+        s["min_gap_m"] for s in summary["per_follower"].values()
+    )
+    passed = not collision_indices and minimum_clearance > MIN_SAFE_CLEARANCE_M
+    sensor_detail = (
+        f"collision sensor hit on follower(s) {collision_indices}; "
+        if collision_indices else ""
+    )
+    return passed, f"{sensor_detail}min gap {minimum_clearance:.2f} m"
+
+
 class Criteria:
     def __init__(self) -> None:
         self._results: List[Tuple[str, bool, str]] = []
@@ -268,10 +282,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"{BOLD}Phase 5 exit criteria{RESET}\n")
     criteria = Criteria()
 
-    no_collision = all(s["min_gap_m"] > MIN_SAFE_CLEARANCE_M
-                       for s in summary["per_follower"].values())
-    criteria.check("no collisions", no_collision,
-                   f"min gap {min(s['min_gap_m'] for s in summary['per_follower'].values()):.2f} m")
+    no_collision, collision_detail = _collision_criterion(summary)
+    criteria.check("no collisions", no_collision, collision_detail)
 
     worst_ttc = min(min_ttc.values()) if min_ttc else math.inf
     criteria.check(f"TTC stayed above {MIN_SAFE_TTC_S:.1f} s", worst_ttc > MIN_SAFE_TTC_S,

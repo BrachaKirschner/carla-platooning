@@ -686,3 +686,21 @@ def test_fsm_uses_the_shared_mechanism():
 
     monitor = TTCSafetyMonitor(SafetyConfig())
     assert isinstance(monitor._gap_guard, Hysteresis)
+
+
+def test_phase5_collision_criterion_reads_the_collision_sensor_summary():
+    """A positive geometric gap must not hide a collision-sensor event."""
+    import importlib.util
+
+    script = Path(DEFAULT_CONFIG).parents[1] / "scripts" / "run_phase5.py"
+    spec = importlib.util.spec_from_file_location("run_phase5", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    summary = {
+        "collisions": [1],
+        "per_follower": {"1": {"min_gap_m": 2.04}},
+    }
+    passed, detail = module._collision_criterion(summary)
+    assert not passed
+    assert "collision sensor hit" in detail

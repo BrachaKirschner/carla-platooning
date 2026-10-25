@@ -371,9 +371,26 @@ Likewise, the fuel experiment is a relative control-effort proxy. CARLA does not
 provide a validated fuel-flow or aerodynamic drafting model, so the project does
 not claim a physical fuel saving.
 
+### 5.8 Compact-gap investigation
+
+A follow-up study tested whether the normal 80 km/h gap could be reduced from
+21.3 m to approximately 12-15 m. The strongest candidate used `3.0 m + 0.55 s
+* speed`, giving 15.2 m at 80 km/h, with a smoother 0.75 jerk-command fraction.
+It passed live steady cruise and total V2V loss, and controlled offline
+frequency-response disturbances with worst gain 0.991 and worst comfort jerk
+0.93 m/s³.
+
+It was not adopted. In live emergency braking it missed the comfort criterion
+(1.12 m/s³ p99), and in the physical cut-in it produced a collision-sensor
+event, 0.75 s minimum TTC, 1.65 s detection latency, and 4.58 m/s³ p99 comfort
+jerk. The current policy passed the same cut-in with 2.43 s TTC and 0.35 s
+detection. The default therefore remains `8.0 m + 0.60 s * speed` (21.3 m at
+80 km/h). Full methods and run identifiers are in
+[`COMPACT_GAP_STUDY.md`](COMPACT_GAP_STUDY.md).
+
 ## 6. Verification
 
-`python tests/run_tests.py` currently runs 386 tests. They cover configuration,
+`python tests/run_tests.py` currently runs 387 tests. They cover configuration,
 geometry, controllers, perception, communication, safety, telemetry, statistics,
 and complete offline scenarios.
 
