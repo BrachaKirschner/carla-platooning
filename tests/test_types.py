@@ -27,9 +27,7 @@ def _raises(exc_type, fn, *args, **kwargs) -> bool:
     return False
 
 
-# --------------------------------------------------------------------------- #
 # ControlCommand
-# --------------------------------------------------------------------------- #
 def test_control_command_rejects_out_of_range_values():
     assert _raises(ValueError, ControlCommand, throttle=1.5)
     assert _raises(ValueError, ControlCommand, brake=-0.1)
@@ -60,9 +58,7 @@ def test_control_command_factories():
     assert ControlCommand(throttle=0.4).with_steer(0.2).throttle == 0.4
 
 
-# --------------------------------------------------------------------------- #
 # EgoState
-# --------------------------------------------------------------------------- #
 def test_ego_state_rejects_negative_speed():
     assert _raises(
         ValueError, EgoState, t=0.0, position=(0, 0, 0), heading=0.0, speed=-1.0
@@ -75,9 +71,7 @@ def test_ego_state_speed_conversion():
     assert state.xy == (0, 0)
 
 
-# --------------------------------------------------------------------------- #
 # RelativeState
-# --------------------------------------------------------------------------- #
 def test_time_to_collision_when_closing():
     """20 m gap closing at 5 m/s gives a 4 s TTC."""
     rel = RelativeState(t=0.0, gap=20.0, range_rate=-5.0, predecessor_speed=15.0)
@@ -127,9 +121,7 @@ def test_relative_state_validity_reflects_sources():
     ).is_valid
 
 
-# --------------------------------------------------------------------------- #
 # CommStatus and V2V
-# --------------------------------------------------------------------------- #
 def test_comm_status_availability_and_dropout_rate():
     lost = CommStatus(t=1.0, quality=CommQuality.LOST)
     assert not lost.available
@@ -165,9 +157,7 @@ def test_v2v_message_rejects_negative_sequence():
     )
 
 
-# --------------------------------------------------------------------------- #
 # Decision and enums
-# --------------------------------------------------------------------------- #
 def test_decision_rejects_negative_setpoints():
     assert _raises(
         ValueError, Decision, t=0.0, mode=BehaviorMode.PLATOON_FOLLOW,

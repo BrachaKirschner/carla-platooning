@@ -1,15 +1,4 @@
-"""Collision sensor wrapper.
-
-"Zero collisions" is a headline safety KPI, so it is measured rather than
-inferred. Deducing collisions from a negative gap in post-processing would
-miss every impact with something other than the tracked predecessor -- a
-cut-in vehicle, a barrier during an abort manoeuvre -- which are precisely the
-cases the scenario suite is designed to provoke.
-
-Collisions are *events*, so this sensor drains its whole queue each tick
-rather than keeping only the newest sample: two impacts in one tick are two
-facts, not one.
-"""
+"""Collision sensor wrapper."""
 
 from __future__ import annotations
 

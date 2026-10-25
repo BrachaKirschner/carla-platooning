@@ -30,7 +30,12 @@ leader:
   cruise_speed_kmh: 80.0
 
 simulation:
-  max_ticks: 1600          # 80 s at 20 Hz
+  # Town04's motorway reaches a tight bend about 37 s after the selected spawn.
+  # The trucks lose speed there from tyre/turning resistance even though the
+  # leader command is constant.  End this baseline before that physical input
+  # disturbance so it measures steady regulation as named; the step, sine and
+  # emergency scenarios exercise transient response explicitly.
+  max_ticks: 700           # 35 s at 20 Hz; 19 s post-settling KPI window
 
 estimation:
   # Phase 1 measures the controller in isolation, on exact state. Phase 2

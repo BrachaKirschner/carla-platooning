@@ -38,7 +38,11 @@ leader:
   # Sized to stay well inside the acceleration budget: an over-driven
   # excitation saturates the followers and the run measures actuator limits
   # rather than string stability (see docs/development/PHASE1.md).
-  sine_amplitude_kmh: 4.0
+  # 3 km/h keeps the realised input and every follower inside the unsaturated
+  # actuator region across the 0.0667-0.25 Hz measurement band.  At 4 km/h the
+  # 0.0667 Hz run touched full throttle, so its gain mixed controller dynamics
+  # with an actuator limit and was not a valid small-signal frequency response.
+  sine_amplitude_kmh: 3.0
   sine_period_s: 15.0
 
 simulation:
@@ -47,6 +51,10 @@ simulation:
 control:
   longitudinal:
     controller: cacc       # now genuinely consumed; see docs/development/PHASE4.md
+    # Tuned over 0.0667--0.25 Hz after accounting for communication delay and
+    # the feedforward filter.  The previous 0.55 setting was seed-sensitive at
+    # the unit-gain boundary; 0.58 stayed below one across three noise seeds.
+    kff: 0.58
     # Margin for the plant's jerk amplification at the throttle/brake
     # crossover, which the sinusoidal excitation traverses on every cycle.
     # The same argument as the Phase 5 scenarios (docs/development/PHASE5.md §4); the

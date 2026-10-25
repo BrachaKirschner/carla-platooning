@@ -1,17 +1,4 @@
-"""Per-tick telemetry schema and streaming writer.
-
-The schema is declared **in full now**, covering every signal the KPIs in
-Phase 6 require, even though Phase 0 only populates a subset. This is a
-deliberate cost paid up front: a schema that grows each phase would mean logs
-from Phase 1 cannot be loaded by the same analysis code as logs from Phase 5,
-and every plotting script would need version branches. Unpopulated fields are
-simply empty.
-
-Writing is *streaming and buffered*: rows are appended to an open CSV handle
-and flushed every ``flush_every`` rows. A run that crashes at tick 4000 still
-yields ~4000 usable rows, which matters because the interesting failures are
-exactly the ones that crash.
-"""
+"""Per-tick telemetry schema and streaming writer."""
 
 from __future__ import annotations
 
@@ -41,7 +28,7 @@ class TelemetryRecord:
     not a column-name parse.
     """
 
-    # -- identity and time (always populated) ------------------------------- #
+    # identity and time (always populated)
     tick: int
     sim_time: float
     vehicle_id: int
@@ -50,7 +37,7 @@ class TelemetryRecord:
     frame: int = 0
     dt: float = 0.0
 
-    # -- ego state (Phase 1) ------------------------------------------------ #
+    # ego state (Phase 1)
     x: Optional[float] = None
     y: Optional[float] = None
     z: Optional[float] = None
@@ -63,7 +50,7 @@ class TelemetryRecord:
     jerk_comfort: Optional[float] = None
     yaw_rate: Optional[float] = None
 
-    # -- spacing and relative state (Phase 1-2) ----------------------------- #
+    # spacing and relative state (Phase 1-2)
     predecessor_id: Optional[int] = None
     gap: Optional[float] = None             # bumper-to-bumper, m
     target_gap: Optional[float] = None
@@ -83,7 +70,7 @@ class TelemetryRecord:
     path_available: Optional[bool] = None
     lookahead_distance: Optional[float] = None
 
-    # -- ground truth, for estimator error analysis (Phase 2-3) ------------- #
+    # ground truth, for estimator error analysis (Phase 2-3)
     gap_truth: Optional[float] = None
     speed_truth: Optional[float] = None
     gap_estimate_error: Optional[float] = None
@@ -99,7 +86,7 @@ class TelemetryRecord:
     raw_gap: Optional[float] = None
     gap_std: Optional[float] = None
 
-    # -- control (Phase 1, 4) ----------------------------------------------- #
+    # control (Phase 1, 4)
     desired_accel: Optional[float] = None
     #: Feedforward contribution to the acceleration command, m/s^2, and the
     #: effective gain applied (ramped, so it differs from the configured kff
@@ -114,7 +101,7 @@ class TelemetryRecord:
     steer: Optional[float] = None
     safety_override: Optional[bool] = None
 
-    # -- decision (Phase 5) ------------------------------------------------- #
+    # decision (Phase 5)
     mode: Optional[str] = None
     emergency: Optional[bool] = None
     decision_reason: Optional[str] = None
@@ -124,7 +111,7 @@ class TelemetryRecord:
     #: distinct from legitimate progression through a manoeuvre.
     rapid_transitions: Optional[int] = None
 
-    # -- communication (Phase 3) -------------------------------------------- #
+    # communication (Phase 3)
     v2v_quality: Optional[str] = None
     v2v_age: Optional[float] = None
     v2v_latency: Optional[float] = None
@@ -143,7 +130,7 @@ class TelemetryRecord:
     commanded_headway: Optional[float] = None
     degraded: Optional[bool] = None
 
-    # -- diagnostics -------------------------------------------------------- #
+    # diagnostics
     collision: Optional[bool] = None
     compute_ms: Optional[float] = None
 
@@ -209,7 +196,7 @@ class DataLogger:
         if self._csv_path is not None:
             self._open_csv()
 
-    # -- lifecycle ---------------------------------------------------------- #
+    # lifecycle
     def _open_csv(self) -> None:
         assert self._csv_path is not None
         try:
@@ -229,7 +216,7 @@ class DataLogger:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-    # -- writing ------------------------------------------------------------ #
+    # writing
     def write(self, record: TelemetryRecord) -> None:
         """Append one record, honouring the decimation setting."""
         if self._closed:
@@ -294,7 +281,7 @@ class DataLogger:
         except Exception as exc:  # pragma: no cover - engine dependent
             _log.warning("parquet output failed (%s); CSV remains authoritative", exc)
 
-    # -- introspection ------------------------------------------------------ #
+    # introspection
     @property
     def row_count(self) -> int:
         return self._row_count
@@ -305,17 +292,7 @@ class DataLogger:
 
 
 class EventLogger:
-    """Append-only JSONL log of discrete events.
-
-    Separate from telemetry because events are sparse and heterogeneous:
-    scenario triggers, mode transitions, V2V dropouts, safety interventions,
-    collisions. In the Phase 6 analysis they become the annotations overlaid
-    on the time-series plots, and the ground truth for "did the emergency
-    brake fire, and when".
-
-    JSONL rather than JSON: each line is independently valid, so an
-    interrupted run still produces a parseable file.
-    """
+    """Append-only JSONL log of discrete events."""
 
     def __init__(self, path: Union[str, Path], flush_immediately: bool = True) -> None:
         self._path = Path(path)

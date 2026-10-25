@@ -1,10 +1,4 @@
-"""Core enumerations shared across the platooning stack.
-
-These are defined in Phase 0 even though several are only *consumed* from
-Phase 3 onward. Fixing the vocabulary early keeps the telemetry schema and
-the module interfaces stable across phases, which is what allows results
-from different phases to be compared without re-processing logs.
-"""
+"""Core enumerations shared across the platooning stack."""
 
 from __future__ import annotations
 

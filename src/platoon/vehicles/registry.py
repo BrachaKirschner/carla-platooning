@@ -1,23 +1,4 @@
-"""Central registry guaranteeing destruction of every spawned actor.
-
-Leaked actors are the most common operational failure in CARLA research code.
-Because the server outlives the client process, a crashed run leaves its
-trucks and sensors in the world; the next run then spawns into occupied space,
-sees phantom radar returns from an abandoned vehicle, and produces results
-that look merely "noisy" rather than obviously broken.
-
-The registry makes cleanup unconditional:
-
-* every spawn is recorded centrally,
-* destruction happens in reverse order (sensors before their parent vehicles,
-  since a destroyed parent orphans its sensors),
-* sensors are stopped before destruction, otherwise queued callbacks can fire
-  against freed memory and hard-crash the client,
-* destruction uses ``apply_batch_sync`` -- one RPC round trip instead of N,
-  which for a 5-truck platoon with 4 sensors each is 20 round trips saved,
-* it is idempotent and exception-safe, so a failure to destroy one actor never
-  prevents the rest from being cleaned up.
-"""
+"""Central registry guaranteeing destruction of every spawned actor."""
 
 from __future__ import annotations
 
@@ -40,7 +21,7 @@ class ActorRegistry:
         self._actors: List[Tuple[Any, str, bool]] = []
         self._destroyed = False
 
-    # -- registration ------------------------------------------------------- #
+    # registration
     def register(self, actor: Any, label: str = "", is_sensor: bool = False) -> Any:
         """Record an actor for later destruction. Returns the actor."""
         if actor is None:
@@ -58,7 +39,7 @@ class ActorRegistry:
         except AttributeError:  # pragma: no cover - stand-in actors
             return repr(actor)
 
-    # -- teardown ----------------------------------------------------------- #
+    # teardown
     def destroy_all(self) -> int:
         """Destroy every registered actor. Idempotent; never raises.
 
@@ -128,14 +109,14 @@ class ActorRegistry:
                 _log.debug("could not destroy %s: %s", label, exc)
         return destroyed
 
-    # -- context manager ---------------------------------------------------- #
+    # context manager
     def __enter__(self) -> "ActorRegistry":
         return self
 
     def __exit__(self, *exc_info: object) -> None:
         self.destroy_all()
 
-    # -- introspection ------------------------------------------------------ #
+    # introspection
     def __len__(self) -> int:
         return len(self._actors)
 

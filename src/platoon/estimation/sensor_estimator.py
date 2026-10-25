@@ -1,36 +1,4 @@
-"""Sensor-driven state estimation.
-
-Replaces :class:`~platoon.estimation.ground_truth.GroundTruthEstimator` in the
-control loop. Same interface, same consumers, no change anywhere else -- which
-is the payoff for having routed Phase 1 through the ``StateEstimator``
-protocol rather than reading vehicle state directly.
-
-What changes is that the gap is now *measured*, and measurement brings four
-problems the ground-truth path did not have.
-
-**The radar reports slant range to a point on the vehicle's rear face; the
-controller needs bumper-to-bumper clearance.** The two differ by the sensor's
-mount offset ahead of the ego's centre, plus the projection onto the ego's
-longitudinal axis. Both corrections are applied here, once, so no consumer has
-to know the sensor is 2.5 m ahead of the vehicle origin.
-
-**Measurements are noisy and the controller differentiates them.** The gap
-estimate feeds a derivative term, so raw radar noise would be amplified by
-``kd``. A constant-velocity Kalman filter on (gap, range rate) smooths the
-estimate while remaining causal -- unlike a moving average, its lag is
-explicit and tunable through the process noise.
-
-**Returns drop out.** A vehicle can be missed for a frame, or the associator
-can reject every cluster. The filter predicts through the gap rather than
-holding the last value, and the resulting estimate is marked with its
-staleness so the safety governor can act on age rather than assume freshness.
-
-**Radar gives range rate but not the predecessor's acceleration.** The CACC
-feedforward needs it, and radar cannot supply it without differentiating twice.
-This is not a defect to be engineered around: it is precisely the gap that V2V
-fills in Phase 3, and the estimator reports ``predecessor_accel = 0`` with the
-V2V validity flag clear rather than manufacturing a number.
-"""
+"""Sensor-based relative-state estimation."""
 
 from __future__ import annotations
 
@@ -56,21 +24,7 @@ _log = get_logger(__name__)
 
 
 class GapFilter:
-    """Constant-velocity Kalman filter on (gap, range rate).
-
-    State ``x = [gap, range_rate]``, transition ``gap += range_rate * dt``.
-
-    A two-state linear filter is the right tool here, not an over-engineered
-    one. The measurement (range, range rate) is linear in the state, so the
-    Kalman gain is optimal rather than heuristic, and the covariance gives a
-    principled measure of confidence that a moving average cannot. Crucially,
-    the covariance *grows* during a dropout, so a stale estimate is
-    self-evidently stale instead of looking as trustworthy as a fresh one.
-
-    The process noise ``q`` is an acceleration uncertainty: it encodes how hard
-    the predecessor might plausibly manoeuvre between measurements, and is the
-    single knob trading smoothing against lag.
-    """
+    """Constant-velocity Kalman filter on (gap, range rate)."""
 
     def __init__(
         self,
@@ -122,19 +76,9 @@ class GapFilter:
             innovation = measurement - self._x[index]
             s = self._p[index][index] + noise
 
-            # Gain column K = P[:, index] / S, and the covariance update
-            # P -= K * P[index, :].
-            #
-            # Every term must be formed from the covariance as it was BEFORE
-            # this measurement was applied. The previous version wrote
-            # P[index][index] first and then reused that already-shrunk value
-            # when correcting P[other][index], which under-corrected the
-            # cross-covariance and left P ASYMMETRIC -- measured at 66% after
-            # thirty updates, for a matrix that is symmetric by definition.
-            # An asymmetric covariance is not a Kalman filter's covariance:
-            # the gains computed from it are no longer the optimal ones, and
-            # the estimator's own confidence -- which the fusion cross-check
-            # and the dropout logic both read -- is wrong.
+            # Gain column K = P[:, index] / S, and the covariance update P -= K *
+            # P[index, :]. Every term must be formed from the covariance as it was
+            # BEFORE this measurement was applied.
             k_index = self._p[index][index] / s
             k_other = self._p[other][index] / s
             self._x[index] += k_index * innovation
@@ -192,18 +136,7 @@ class EstimatorDiagnostics:
 
 
 class SensorStateEstimator:
-    """Fuses radar, IMU and GNSS into ego and relative state.
-
-    Satisfies :class:`platoon.core.interfaces.StateEstimator`.
-
-    The ego state still comes from the simulator's own kinematics. That is a
-    deliberate, documented scope boundary: full ego-state estimation from
-    GNSS+IMU is a dead-reckoning problem whose error would confound the
-    *spacing* measurement this phase exists to characterise. The IMU is used
-    for the ego acceleration and yaw rate the controller and associator
-    consume, so the noisy path is exercised where it matters, and the sensors
-    are wired and logged ready for Phase 3.
-    """
+    """Fuses radar, IMU and GNSS into ego and relative state."""
 
     def __init__(
         self,
@@ -215,23 +148,7 @@ class SensorStateEstimator:
         sensor_mount_height: float = 2.8,
         perception_source: Optional[str] = None,
     ) -> None:
-        """
-        Args:
-            ego_vehicle: The :class:`~platoon.vehicles.vehicle.Vehicle`.
-            sensors: The vehicle's :class:`~platoon.sensors.factory.SensorSuite`.
-            config: Filter and association parameters.
-            sensor_mount_x: Ranging sensor's mount offset ahead of the vehicle
-                origin, m.
-            sensor_range_noise_std: The sensor's MEASURED range noise, used
-                for the clustering bias correction. Deliberately distinct
-                from ``config.range_std``, which is the noise the filter
-                assumes.
-            sensor_mount_height: Height of the ranging sensor above the road,
-                m. Read only when ``perception_source`` is "lidar", to convert
-                each point's sensor-relative height into height above the
-                road for the clutter gate.
-            perception_source: "radar" or "lidar". Defaults to
-                ``config.perception_source`` when not given explicitly.
+        """Args: ego_vehicle: The :class:`~platoon.vehicles.vehicle.Vehicle`. sensors: The vehicle's :class:`~platoon.sensors.factory.SensorSuite`. config: Filter and association parameters. sensor_mount_x: Ranging sensor's mount offset ahead of the vehicle origin, m. sensor_range_noise_std: The sensor's MEASURED range noise, used for the clustering bias correction. Deliberately distinct from ``config.range_std``, which is the noise the filter assumes. sensor_mount_height: Height of the ranging sensor above the road, m. Read only when ``perception_source`` is "lidar", to convert each point's sensor-relative height into height above the road for the clutter gate. perception_source: "radar" or "lidar". Defaults to ``config.perception_source`` when not given explicitly.
         """
         self._ego = ego_vehicle
         self._sensors = sensors
@@ -241,10 +158,16 @@ class SensorStateEstimator:
         self._perception_source = perception_source or config.perception_source
 
         if self._perception_source == "lidar":
+            # A roof-mounted lidar sees the ego truck's cab.  Reject every
+            # return up to just beyond the front bumper; otherwise the nearest
+            # in-lane cluster is the ego vehicle itself and produces a
+            # negative bumper gap.
+            front_overhang = max(0.0, self._ego.extent_x - sensor_mount_x)
             self._associator = LidarTargetAssociator(
                 lane_half_width=config.lane_half_width,
                 min_height_m=config.lidar_min_height_m,
                 max_height_m=config.lidar_max_height_m,
+                min_longitudinal_m=max(0.5, front_overhang + 0.25),
                 cluster_radius=config.cluster_radius,
                 gate_radius=config.track_gate_radius,
                 max_dropouts=config.max_dropout_ticks,
@@ -283,7 +206,7 @@ class SensorStateEstimator:
         self._ego_accel = 0.0
         self._yaw_rate = 0.0
 
-    # -- interface ---------------------------------------------------------- #
+    # interface
     def predict(self, dt: float) -> None:
         self._filter.predict(dt)
 
@@ -392,7 +315,7 @@ class SensorStateEstimator:
             staleness=staleness,
         )
 
-    # -- internals ---------------------------------------------------------- #
+    # internals
     def _build_ego_state(self, now: float) -> EgoState:
         """Ego kinematics, with acceleration and yaw rate from the IMU."""
         state = self._ego.get_ground_truth(now)
@@ -451,23 +374,11 @@ class SensorStateEstimator:
         )
 
     def _to_bumper_gap(self, longitudinal: float) -> float:
-        """Convert a sensor-frame along-track distance to bumper clearance.
-
-        The associator already resolves each cluster into along-track and
-        cross-track components, so no azimuth projection is needed here -- and
-        doing it on the slant range would double-count the correction.
-
-        What remains is the mount geometry. The radar sits ``_mount_x`` ahead
-        of the vehicle origin, while the bumper sits ``extent_x`` ahead of it,
-        so the sensor is *behind* the bumper by the difference and the measured
-        distance overstates the clearance by exactly that much. Every KPI in
-        this project is defined on bumper-to-bumper clearance, so the
-        correction belongs here, once, rather than in each consumer.
-        """
+        """Convert a sensor-frame along-track distance to bumper clearance."""
         front_overhang = self._ego.extent_x - self._mount_x
         return longitudinal - front_overhang
 
-    # -- accessors ---------------------------------------------------------- #
+    # accessors
     @property
     def diagnostics(self) -> EstimatorDiagnostics:
         return self._diagnostics

@@ -1,23 +1,4 @@
-"""Independent safety governor.
-
-The governor sits *outside* the controller and holds final authority over the
-command sent to the vehicle. Keeping it independent has a specific
-experimental purpose: a controller bug then shows up as degraded tracking
-rather than as a collision, and the safety envelope stays identical across
-every experimental condition, so conditions remain comparable.
-
-Two implementations:
-
-* :class:`PassthroughSafetyMonitor` -- never intervenes. This is the Phase 6
-  **control condition** used to measure what the governor actually contributes,
-  and the configuration under which the raw controller's behaviour is
-  observable. It is a permanent artefact, not a stub.
-* :class:`TTCSafetyMonitor` -- the real governor. Phase 1 already needs it,
-  because a mistuned gain during development should not produce a collision
-  that has to be diagnosed from wreckage.
-
-Both satisfy :class:`platoon.core.interfaces.SafetyMonitor`.
-"""
+"""Independent time-to-collision safety controller."""
 
 from __future__ import annotations
 
@@ -71,52 +52,11 @@ class PassthroughSafetyMonitor:
 
 
 class TTCSafetyMonitor:
-    """Overrides with full braking when TTC or gap breaches a threshold.
-
-    Two design points worth stating explicitly:
-
-    **Persistence filtering.** A single-tick estimator transient must not
-    command an emergency stop. The trigger has to hold for
-    ``trigger_persistence_ticks`` consecutive ticks (100 ms at 20 Hz) before
-    the override engages -- long enough to reject noise, short enough to stay
-    well inside the 300 ms reaction budget.
-
-    **The trigger sits above the KPI.** The project requires TTC > 1.0 s at all
-    times, so the governor fires at 1.5 s: it intervenes *before* the criterion
-    is breached rather than recording the breach and reacting to it.
-
-    An invalid relative-state estimate is treated as *not* a trigger. Braking
-    on missing data would make every sensor dropout an emergency stop, which is
-    both unsafe in traffic and useless as an experiment.
-
-    **Constant-deceleration TTC.** The first-order form ``gap / -range_rate``
-    assumes the closing rate stays constant, which is exactly wrong during the
-    event it is meant to detect: a braking predecessor is *increasing* the
-    closing rate every tick. The constant-deceleration form accounts for the
-    relative acceleration and therefore fires earlier when it matters, later
-    when it does not:
-
-        gap + v_rel*t + 0.5*a_rel*t^2 = 0
-
-    solved for the smallest positive root. With ``a_rel = 0`` it reduces
-    exactly to the first-order form, so the two agree whenever the assumption
-    behind the simpler one holds. Both are computed and logged, because the
-    difference between them is a measure of how much warning the extra term
-    buys.
-    """
+    """Overrides with full braking when TTC or gap breaches a threshold."""
 
     def __init__(self, config: SafetyConfig, dt: float = 0.05) -> None:
         self._cfg = config
-        #: Timestep used to age the intervention hold and release ramp.
-        #:
-        #: Taken from the simulation rather than assumed. It was previously
-        #: computed as ``trigger_persistence_ticks and 0.05 or 0.05``, which
-        #: evaluates to 0.05 for every possible input -- a hard-coded 20 Hz
-        #: wearing the shape of a configurable expression. Since
-        #: ``simulation.fixed_delta_seconds`` is documented as a knob to
-        #: tighten, that silently mis-timed ``min_hold_s`` and ``release_s`` by
-        #: the ratio of the real timestep to 0.05: at 100 Hz the governor would
-        #: have released a safety intervention five times too early.
+        #: Simulation timestep used for the hold and release durations.
         self._dt = float(dt)
         self._consecutive = 0
         self._diagnostics = SafetyDiagnostics()
@@ -178,6 +118,12 @@ class TTCSafetyMonitor:
         ego: EgoState,
         rel: RelativeState,
     ) -> Tuple[ControlCommand, bool]:
+        # The abort boundary is a state-validity condition, not a braking
+        # policy.  It must still be observed for passthrough/ablation runs
+        # where ordinary intervention is intentionally disabled.
+        if math.isfinite(rel.gap) and rel.gap < self._cfg.abort_gap_m:
+            self._abort_recommended = True
+
         if not self._cfg.enabled:
             return command, False
 
@@ -188,13 +134,8 @@ class TTCSafetyMonitor:
         elif ttc < self._cfg.ttc_threshold_s:
             reason = f"TTC {ttc:.2f} s below threshold {self._cfg.ttc_threshold_s:.2f} s"
 
-        # abort_gap_m was declared in Phase 0 and validated ever since, but
-        # nothing read it until the Phase 4 audit found it. Below this gap the
-        # situation is past recovery by spacing control and the platoon must
-        # dissolve, which the FSM acts on.
-        if rel.gap < self._cfg.abort_gap_m:
-            self._abort_recommended = True
-
+        # Below abort_gap_m, ordinary spacing control is no longer trusted to
+        # recover the platoon; the FSM handles dissolution.
         if reason:
             self._consecutive += 1
         else:

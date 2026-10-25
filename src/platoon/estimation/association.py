@@ -1,53 +1,4 @@
-"""Radar target association: deciding which returns are the predecessor.
-
-This is the hard problem in Phase 2, and the one that silently ruins
-sensor-driven platooning if treated as an afterthought. A radar scan on a
-highway contains returns from guard rails, overhead gantries, signs, the road
-surface, and vehicles in adjacent lanes. Associating the wrong return closes
-the control loop around a stationary object, and the follower brakes to a stop
-behind a barrier while the telemetry shows a perfectly tracked "gap".
-
-Four filters are applied in order, each rejecting a specific failure mode.
-
-**1. Absolute-speed clutter rejection.** A static object's radial velocity
-relative to a sensor closing on it equals the ego's own speed. Adding the
-ego's speed back therefore recovers each return's *ground* speed, and anything
-near zero is infrastructure. This is how automotive radar separates targets
-from clutter, and it is far more robust than a range or intensity threshold
-because it uses the one quantity radar measures directly and precisely.
-
-**2. Curvature-aware lateral gating.** The failure a straight-ahead gate
-produces is specific and severe: on a curve the predecessor sits at a large
-azimuth while the guard rail on the inside of the bend sits directly ahead, so
-a "nearest return near boresight" heuristic locks onto the barrier exactly
-when the platoon most needs the vehicle. The gate is therefore applied about
-the *predicted lane arc*, reconstructed from the ego's yaw rate and speed,
-rather than about the sensor axis.
-
-**3. Clustering, with an order-statistic bias correction.** A single vehicle
-produces many returns. They are grouped by proximity in the
-along-track/cross-track plane, and each cluster's range is taken as the minimum
-over its members -- the nearest point of the vehicle, which is what
-bumper-to-bumper spacing is defined on.
-
-Taking a minimum over *noisy* measurements introduces a systematic bias, and it
-is not small. The minimum of N samples drawn about a true value with standard
-deviation sigma has expectation below that value by roughly ``1.16 * sigma``
-for N = 5 -- with 0.08 m range noise that is a **9 cm underestimate of the gap
-on every single tick**, in the dangerous direction. It survives any amount of
-temporal filtering because it is a bias, not noise, and it would be invisible
-to a validation that only reported RMS error.
-
-The correction is analytic rather than tuned: the expected value of the minimum
-of N standard normals is approximated by Blom's formula, and the known sensor
-noise and observed cluster size give the offset directly.
-
-**4. Track continuity.** Among surviving clusters, the one closest to the
-previous target's predicted position wins, subject to a gate. Continuity is
-what stops the estimate flickering between the predecessor and a vehicle
-overtaking in the next lane, and it is what makes a cut-in detectable in
-Phase 5 as a *new* track rather than as a discontinuity in the old one.
-"""
+"""Radar and LiDAR predecessor association."""
 
 from __future__ import annotations
 
@@ -101,17 +52,7 @@ _log = get_logger(__name__)
 
 
 def _lane_offset_at(longitudinal: float, speed: float, yaw_rate: float) -> float:
-    """Predicted lateral offset of the lane centre at a given distance ahead.
-
-    Shared between the radar and lidar associators: the predicted lane arc
-    depends only on the ego's own motion, not on which sensor is asking. The
-    ego's instantaneous turn radius is ``R = v / yaw_rate``. Following that arc
-    for an along-track distance ``s`` displaces the lane centre laterally by
-    ``R * (1 - cos(s/R))``, which for ``s << R`` reduces to the familiar
-    ``s^2 / (2R)``. The exact form is used because at a 100 m radius and 60 m
-    of range the small-angle approximation is already 4% adrift -- a quarter
-    of a lane width.
-    """
+    """Predicted lateral offset of the lane centre at a given distance ahead."""
     if abs(yaw_rate) < 1e-4 or speed < 0.5:
         return 0.0
     radius = speed / yaw_rate
@@ -124,16 +65,7 @@ def _lane_offset_at(longitudinal: float, speed: float, yaw_rate: float) -> float
 
 
 def _min_order_statistic_offset(n: int) -> float:
-    """Expected value of the minimum of ``n`` standard normal samples.
-
-    Shared between the radar and lidar associators: both take the minimum
-    range over a cluster of noisy returns, and that minimum is biased low by
-    the same amount for the same reason regardless of which sensor produced
-    the returns. Blom's approximation to the expected order statistic:
-    ``E[X_(1)] ~ Phi^-1(0.375 / (n + 0.25))``, accurate to better than 1% for
-    n >= 2, which is far inside the precision that matters here. Returns a
-    negative number; subtracting it debiases a minimum.
-    """
+    """Expected value of the minimum of ``n`` standard normal samples."""
     if n < 2:
         return 0.0
     p = 0.375 / (n + 0.25)
@@ -196,18 +128,7 @@ class RadarTargetAssociator:
         range_noise_std: float = 0.10,
         min_support: int = 1,
     ) -> None:
-        """
-        Args:
-            lane_half_width: Cross-track gate about the predicted lane arc, m.
-            min_absolute_speed: Ground speed below which a return is treated as
-                infrastructure, m/s.
-            cluster_radius: Grouping distance for returns from one vehicle, m.
-            gate_radius: Maximum jump from the predicted track position that is
-                still accepted as the same target, m.
-            max_dropouts: Consecutive misses before the track is dropped and
-                association restarts from scratch.
-            min_support: Minimum returns per cluster. Raising it rejects
-                spurious single returns at the cost of losing distant targets.
+        """Args: lane_half_width: Cross-track gate about the predicted lane arc, m. min_absolute_speed: Ground speed below which a return is treated as infrastructure, m/s. cluster_radius: Grouping distance for returns from one vehicle, m. gate_radius: Maximum jump from the predicted track position that is still accepted as the same target, m. max_dropouts: Consecutive misses before the track is dropped and association restarts from scratch. min_support: Minimum returns per cluster. Raising it rejects spurious single returns at the cost of losing distant targets.
         """
         self._lane_half_width = lane_half_width
         self._min_absolute_speed = min_absolute_speed
@@ -222,7 +143,7 @@ class RadarTargetAssociator:
         self._associations = 0
         self._misses = 0
 
-    # -- main entry point --------------------------------------------------- #
+    # main entry point
     def associate(
         self,
         detections: Sequence[RadarDetection],
@@ -231,20 +152,10 @@ class RadarTargetAssociator:
         range_rate_of,
         dt: float = 0.05,
     ) -> AssociationResult:
-        """Select the predecessor target from one scan.
-
-        Args:
-            detections: The scan.
-            ego_speed: Ego ground speed, m/s.
-            yaw_rate: Ego yaw rate, rad/s, used to predict the lane arc.
-            range_rate_of: Callable mapping a detection to its range rate,
-                supplied by the sign-convention resolver so this module never
-                hard-codes an assumption about CARLA's field.
-            dt: Timestep, for propagating the previous track.
-        """
+        """Select the predecessor target from one scan."""
         total = len(detections)
 
-        # --- 1. clutter rejection by ground speed --------------------------
+        # 1. clutter rejection by ground speed
         moving: List[Tuple[RadarDetection, float, float]] = []
         rejected_static = 0
         for detection in detections:
@@ -260,7 +171,7 @@ class RadarTargetAssociator:
                 continue
             moving.append((detection, range_rate, absolute_speed))
 
-        # --- 2. curvature-aware lateral gating -----------------------------
+        # 2. curvature-aware lateral gating
         gated: List[Tuple[RadarDetection, float, float, float]] = []
         rejected_lateral = 0
         for detection, range_rate, absolute_speed in moving:
@@ -273,10 +184,10 @@ class RadarTargetAssociator:
                 continue
             gated.append((detection, range_rate, absolute_speed, lane_offset))
 
-        # --- 3. clustering --------------------------------------------------
+        # 3. clustering
         clusters = self._cluster(gated)
 
-        # --- 4. track continuity -------------------------------------------
+        # 4. track continuity
         target, continued = self._select(clusters, dt)
 
         if target is None:
@@ -302,7 +213,7 @@ class RadarTargetAssociator:
             dropouts=self._dropouts,
         )
 
-    # -- internals ---------------------------------------------------------- #
+    # internals
     def _lane_offset_at(self, longitudinal: float, speed: float, yaw_rate: float) -> float:
         return _lane_offset_at(longitudinal, speed, yaw_rate)
 
@@ -361,19 +272,7 @@ class RadarTargetAssociator:
     def _select(
         self, clusters: Sequence[RadarTarget], dt: float
     ) -> Tuple[Optional[RadarTarget], bool]:
-        """Choose a cluster.
-
-        Continuity disambiguates between comparable candidates; it does **not**
-        outrank proximity. A valid in-lane cluster meaningfully nearer than the
-        tracked target is a vehicle physically between the ego and that target,
-        and it wins unconditionally — the ego will reach it first, so it is the
-        relevant target regardless of how well the old one is being tracked.
-
-        This is the cut-in case, and getting the precedence backwards is silent
-        and severe: the follower keeps regulating a 21 m gap to the leader
-        while an intruder sits 10 m ahead, entirely unmodelled. Measured before
-        this fix, the platoon never reacted to a cut-in at all.
-        """
+        """Choose a cluster."""
         if not clusters:
             return None, False
 
@@ -405,7 +304,7 @@ class RadarTargetAssociator:
         # cluster and start a new track.
         return nearest, False
 
-    # -- lifecycle ---------------------------------------------------------- #
+    # lifecycle
     def reset(self) -> None:
         self._previous = None
         self._dropouts = 0
@@ -434,14 +333,7 @@ def _median(values: Sequence[float]) -> float:
 
 
 def _lane_offset_vectorized(longitudinal: np.ndarray, speed: float, yaw_rate: float) -> np.ndarray:
-    """Vectorised form of :func:`_lane_offset_at`, for a lidar frame's points.
-
-    A radar scan is a handful of pre-clustered detections, so the scalar,
-    per-detection form is cheap enough as is. A lidar frame gated only by
-    height and forward distance is still thousands of points, and this stage
-    runs before clustering has had a chance to shrink that -- a Python-level
-    call per point here would make gating the dominant per-tick cost.
-    """
+    """Vectorised form of :func:`_lane_offset_at`, for a lidar frame's points."""
     if abs(yaw_rate) < 1e-4 or speed < 0.5:
         return np.zeros_like(longitudinal)
     radius = speed / yaw_rate
@@ -453,15 +345,7 @@ def _lane_offset_vectorized(longitudinal: np.ndarray, speed: float, yaw_rate: fl
 
 @dataclass(frozen=True, slots=True)
 class LidarTarget:
-    """A clustered lidar target in the ego's body frame.
-
-    No ``range_rate`` or ``absolute_speed`` field: a point cloud carries no
-    velocity, so both would have to be manufactured. Range rate is obtained by
-    :class:`~platoon.estimation.sensor_estimator.SensorStateEstimator`
-    differencing successive ``longitudinal`` values instead, which is the one
-    place in the pipeline that already owns the tick-to-tick history needed
-    to do that honestly.
-    """
+    """A clustered lidar target in the ego's body frame."""
 
     #: Along-track distance from the sensor, metres.
     longitudinal: float
@@ -497,54 +381,26 @@ class LidarAssociationResult:
 
 
 class LidarTargetAssociator:
-    """Selects the predecessor from a lidar point cloud and maintains the track.
-
-    Mirrors :class:`RadarTargetAssociator`'s clustering, order-statistic bias
-    correction and track-continuity logic, adapted to lidar's two structural
-    differences from radar:
-
-    * there is no velocity field, so clutter cannot be rejected by ground
-      speed. Height above the road surface is the substitute: a guard rail
-      or the road itself sits outside the band a truck's rear face occupies;
-    * a frame is a point cloud of thousands of returns, not a handful of
-      pre-clustered detections, so height and lateral gating are vectorised
-      and run before clustering, cutting the volume before the O(n log n)
-      clustering pass -- identical in structure to the radar associator --
-      runs on what remains.
-    """
+    """Selects the predecessor from a lidar point cloud and maintains the track."""
 
     def __init__(
         self,
         lane_half_width: float = 1.8,
         min_height_m: float = 0.2,
         max_height_m: float = 4.0,
+        min_longitudinal_m: float = 0.5,
         cluster_radius: float = 3.0,
         gate_radius: float = 6.0,
         max_dropouts: int = 10,
         range_noise_std: float = 0.05,
         min_support: int = 3,
     ) -> None:
-        """
-        Args:
-            lane_half_width: Cross-track gate about the predicted lane arc, m.
-            min_height_m: Height above the road below which a return is
-                treated as the road surface itself, m.
-            max_height_m: Height above the road beyond which a return is
-                treated as an overhead structure, m.
-            cluster_radius: Grouping distance for returns from one vehicle, m.
-            gate_radius: Maximum jump from the predicted track position that
-                is still accepted as the same target, m.
-            max_dropouts: Consecutive misses before the track is dropped.
-            range_noise_std: The lidar's measured range noise, for the
-                clustering bias correction.
-            min_support: Minimum points per cluster. A truck's rear face
-                returns far more points than radar ever would, so this is set
-                higher than radar's to reject a stray guard-rail sliver that
-                survived gating, which is a risk radar does not have.
+        """Args: lane_half_width: Cross-track gate about the predicted lane arc, m. min_height_m: Height above the road below which a return is treated as the road surface itself, m. max_height_m: Height above the road beyond which a return is treated as an overhead structure, m. min_longitudinal_m: Nearest sensor-frame x coordinate that can belong to another actor. The estimator sets this beyond the ego vehicle's front bumper so roof-mounted lidar cannot associate returns from its own cab. cluster_radius: Grouping distance for returns from one vehicle, m. gate_radius: Maximum jump from the predicted track position that is still accepted as the same target, m. max_dropouts: Consecutive misses before the track is dropped. range_noise_std: The lidar's measured range noise, for the clustering bias correction. min_support: Minimum points per cluster. A truck's rear face returns far more points than radar ever would, so this is set higher than radar's to reject a stray guard-rail sliver that survived gating, which is a risk radar does not have.
         """
         self._lane_half_width = lane_half_width
         self._min_height = min_height_m
         self._max_height = max_height_m
+        self._min_longitudinal = min_longitudinal_m
         self._cluster_radius = cluster_radius
         self._gate_radius = gate_radius
         self._max_dropouts = max_dropouts
@@ -556,7 +412,7 @@ class LidarTargetAssociator:
         self._associations = 0
         self._misses = 0
 
-    # -- main entry point --------------------------------------------------- #
+    # main entry point
     def associate(
         self,
         points: np.ndarray,
@@ -565,22 +421,7 @@ class LidarTargetAssociator:
         sensor_height_m: float = 2.8,
         dt: float = 0.05,
     ) -> LidarAssociationResult:
-        """Select the predecessor target from one lidar frame.
-
-        Args:
-            points: ``(N, 4)`` array of ``(x, y, z, intensity)`` in the
-                sensor's local frame, as produced by
-                :class:`~platoon.sensors.lidar.LidarSensor`.
-            ego_speed: Ego ground speed, m/s.
-            yaw_rate: Ego yaw rate, rad/s, used to predict the lane arc.
-            sensor_height_m: Height of the sensor mount above the road, m,
-                used to convert each point's sensor-relative ``z`` into height
-                above the road surface.
-            dt: Timestep. Accepted for interface parity with the radar
-                associator; unlike radar, track prediction here uses a
-                zero-order hold rather than a range-rate propagation, because
-                nothing in this class ever measures a range rate.
-        """
+        """Select the predecessor target from one lidar frame."""
         total = int(points.shape[0]) if points.size else 0
         after_height = after_gating = 0
         clusters: List[LidarTarget] = []
@@ -593,7 +434,7 @@ class LidarTargetAssociator:
             keep = (
                 (height_above_road >= self._min_height)
                 & (height_above_road <= self._max_height)
-                & (x > 0.5)  # behind or on top of the sensor mount
+                & (x > self._min_longitudinal)
             )
             after_height = int(np.count_nonzero(keep))
 
@@ -631,7 +472,7 @@ class LidarTargetAssociator:
             dropouts=self._dropouts,
         )
 
-    # -- internals ---------------------------------------------------------- #
+    # internals
     def _cluster(
         self, xs: np.ndarray, ys: np.ndarray, offsets: np.ndarray
     ) -> List[LidarTarget]:
@@ -679,16 +520,7 @@ class LidarTargetAssociator:
     def _select(
         self, clusters: Sequence[LidarTarget], dt: float
     ) -> Tuple[Optional[LidarTarget], bool]:
-        """Choose a cluster.
-
-        Identical precedence rule to the radar associator's cut-in handling: a
-        valid in-lane cluster meaningfully nearer than the tracked target wins
-        unconditionally, because it is something that has come between the ego
-        and the old target. Track prediction is a zero-order hold rather than
-        a range-rate propagation -- there is no measured range rate here to
-        propagate with -- which is accurate enough at 20 Hz that the gate
-        radius absorbs the one-tick motion it does not model.
-        """
+        """Choose a cluster."""
         if not clusters:
             return None, False
 
@@ -713,7 +545,7 @@ class LidarTargetAssociator:
 
         return nearest, False
 
-    # -- lifecycle ---------------------------------------------------------- #
+    # lifecycle
     def reset(self) -> None:
         self._previous = None
         self._dropouts = 0

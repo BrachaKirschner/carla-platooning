@@ -1,10 +1,4 @@
-"""Offline analysis of run telemetry.
-
-Separated from the simulation layer so the metrics can be recomputed from an
-archived CSV without re-running anything -- which is what makes a result
-checkable months later, and what lets the Phase 6 sweep reprocess hundreds of
-runs without a simulator.
-"""
+"""Offline analysis of run telemetry."""
 
 from __future__ import annotations
 

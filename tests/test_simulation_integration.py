@@ -1,11 +1,4 @@
-"""End-to-end Phase 0 validation against the fake CARLA server.
-
-Exercises the real production code paths -- connection, world settings,
-spawning, ticking, determinism checks, telemetry, teardown -- with only the
-``carla`` module substituted. This is what makes the Phase 0 exit criteria
-checkable on any machine, and it also covers the failure paths that are
-painful to reproduce against a live server.
-"""
+"""End-to-end Phase 0 validation against the fake CARLA server."""
 
 from __future__ import annotations
 
@@ -44,13 +37,7 @@ from platoon.vehicles.registry import ActorRegistry
 
 
 def _sync_world(**kwargs):
-    """A fake world in SYNCHRONOUS mode, as production always uses.
-
-    Spawn verification requires ticking, because CARLA only publishes actor
-    transforms through the world snapshot. Constructing a world without
-    synchronous mode made these tests exercise a configuration the project
-    never runs in, and hid the post-spawn snapshot delay entirely.
-    """
+    """A fake world in SYNCHRONOUS mode, as production always uses."""
     world = fake_carla.World(**kwargs)
     settings = world.get_settings()
     settings.synchronous_mode = True
@@ -75,9 +62,7 @@ def _config(tmp: str, **overrides) -> ConfigManager:
     return ConfigManager.load(DEFAULT_CONFIG, set_args=set_args)
 
 
-# --------------------------------------------------------------------------- #
 # The injection seam itself
-# --------------------------------------------------------------------------- #
 def test_missing_carla_raises_an_actionable_error():
     """The message must tell the user how to fix it, not just fail."""
     reset_carla_module()
@@ -97,9 +82,7 @@ def test_injection_is_restored_on_exit():
     reset_carla_module()
 
 
-# --------------------------------------------------------------------------- #
 # Connection layer
-# --------------------------------------------------------------------------- #
 def test_connection_retries_then_succeeds():
     with using_carla_module(fake_carla):
         fake_carla.Client.fail_connections = 2
@@ -135,9 +118,7 @@ def _config_carla(**overrides):
     return CarlaConfig(**overrides)
 
 
-# --------------------------------------------------------------------------- #
 # World settings lifecycle
-# --------------------------------------------------------------------------- #
 def test_synchronous_mode_is_applied_and_always_restored():
     """A server left in synchronous mode hangs every subsequent client."""
     with using_carla_module(fake_carla):
@@ -199,9 +180,7 @@ def test_injected_frame_skip_is_detected():
             manager.restore_settings()
 
 
-# --------------------------------------------------------------------------- #
 # Spawning
-# --------------------------------------------------------------------------- #
 def test_platoon_spawns_with_the_configured_gap():
     """The achieved gap must match the requested one despite unknown extents."""
     with using_carla_module(fake_carla):
@@ -295,9 +274,7 @@ def test_occupied_spawn_point_produces_a_diagnostic_error():
             assert "reload_map" in str(exc)
 
 
-# --------------------------------------------------------------------------- #
 # Actor registry
-# --------------------------------------------------------------------------- #
 def test_registry_destroys_every_actor():
     """Leaked actors corrupt the next run with phantom traffic."""
     with using_carla_module(fake_carla):
@@ -323,9 +300,7 @@ def test_registry_destroy_is_idempotent():
         assert registry.destroy_all() == 0
 
 
-# --------------------------------------------------------------------------- #
 # Full lifecycle
-# --------------------------------------------------------------------------- #
 def test_full_run_produces_complete_artefacts():
     """The Phase 0 exit criterion, checked end to end."""
     with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
@@ -362,6 +337,8 @@ def test_full_run_produces_complete_artefacts():
 
         metadata = json.loads((run_dir / "metadata.json").read_text())
         assert metadata["status"] == "complete"
+        assert metadata["simulation_backend"] == "offline_test_double"
+        assert metadata["carla"]["backend"] == "offline_test_double"
         assert metadata["termination_reason"] == "max_ticks"
         assert metadata["determinism_violations"] == 0
         assert metadata["seeds"]["master"] == 42
@@ -442,17 +419,7 @@ def test_stop_records_the_requested_termination_reason():
 
 
 def test_a_stalling_lane_graph_is_detected_rather_than_stacking_vehicles():
-    """Reproduces the CARLA 0.9.16 / Town04 spawn failure.
-
-    ``previous()`` returned a waypoint at the same position, so the distance
-    budget was consumed without the waypoint moving and all three vehicles were
-    placed at one point. The reported gap was exactly minus one vehicle length
-    -- exactly zero longitudinal separation -- and CARLA did not reject the
-    overlapping spawns because its collision check does not see an actor until
-    the world ticks.
-
-    The walk must now measure achieved displacement and refuse to continue.
-    """
+    """Reproduces the CARLA 0.9.16 / Town04 spawn failure."""
     with using_carla_module(fake_carla):
         from platoon.config.schema import PlatoonConfig
 
@@ -494,18 +461,7 @@ def test_a_healthy_lane_graph_still_spawns_normally():
 
 
 def test_spawn_geometry_is_measured_only_after_the_world_ticks():
-    """Reproduces the live CARLA 0.9.16 spawn failure.
-
-    CARLA publishes actor state through the world snapshot, which advances only
-    on `tick()`. A freshly spawned actor reports the ORIGIN from
-    `get_transform()` until then, so measuring spacing before ticking gives a
-    longitudinal separation of exactly zero for every pair -- a bumper-to-bumper
-    gap of exactly minus one vehicle length.
-
-    The offline fake used to publish the spawn transform immediately, which is
-    why no test caught this. The fake now models the delay, so this test fails
-    if the factory ever measures geometry before advancing the world again.
-    """
+    """Reproduces the live CARLA 0.9.16 spawn failure."""
     with using_carla_module(fake_carla):
         from platoon.config.schema import PlatoonConfig
 
@@ -539,15 +495,7 @@ def test_an_unticked_actor_reports_the_origin():
 
 
 def test_spawning_across_a_sharp_bend_is_refused():
-    """Reproduces the Town04 spawn-point-0 failure.
-
-    That lane turns ~130 degrees through a junction within the platoon's
-    length. Spacing is measured bumper-to-bumper along the follower's heading,
-    so the achieved gap collapses: follower 1 was placed 28.47 m along the lane
-    and measured 3.46 m, while follower 2 -- on the straight section -- measured
-    exactly 20.00 m. Placing vehicles that much closer than configured is not
-    something to warn about and continue past.
-    """
+    """Reproduces the Town04 spawn-point-0 failure."""
     with using_carla_module(fake_carla):
         from platoon.config.schema import PlatoonConfig
 
@@ -600,14 +548,7 @@ def test_a_straight_lane_is_still_accepted():
 
 
 def test_spawn_point_is_auto_selected_when_the_default_is_unusable():
-    """A hard-coded spawn index cannot be portable.
-
-    Which spawn points have a straight, junction-free stretch long enough for
-    the platoon differs between maps AND between CARLA builds: index 0 on
-    Town04 bends ~89 degrees through a junction under CARLA 0.9.16, so the
-    shipped default failed on a real simulator. The factory now measures the
-    map it is given.
-    """
+    """A hard-coded spawn index cannot be portable."""
     with using_carla_module(fake_carla):
         from platoon.config.schema import PlatoonConfig
 
@@ -719,19 +660,7 @@ def _forward_measurer() -> VehicleFactory:
 
 
 def test_a_forward_route_that_runs_out_is_reported_at_its_true_length():
-    """The forward-lane check must actually reject a stretch that ends.
-
-    This check exists because selecting a spawn point on the strength of the
-    lane BEHIND it alone put the leader onto a stretch that ran out, and it
-    left the carriageway within seconds on Town04. The check was then defeated
-    by its own loop detection: the "have I been here before" key buckets arc
-    length into 25 m segments while the walk stepped only 2 m, so the second
-    waypoint landed in the bucket the first was already in and the route was
-    declared a closed loop -- and therefore of unlimited length -- after one
-    step. Measured on Town04/0.9.16, all 46 candidate spawn points reported
-    "loop after 2 m" and every one was credited with the full requirement, so
-    a 30 km/h slip road was selected for an 80 km/h platoon experiment.
-    """
+    """The forward-lane check must actually reject a stretch that ends."""
     with using_carla_module(fake_carla):
         measured = _forward_measurer()._measure_forward(
             _StubWaypoint(0.0, limit=300.0), 722.0
@@ -751,14 +680,7 @@ def test_a_forward_route_with_enough_lane_satisfies_the_requirement():
 
 
 def test_a_slow_road_is_not_auto_selected_when_a_fast_one_exists():
-    """Geometry is not the only precondition for a cruise experiment.
-
-    Auto-selection scored spawn points on bend, junctions and lane length
-    alone, so on Town04 it put an 80 km/h platoon on a 30 km/h section. The
-    Traffic Manager's margin clamp then held the leader at ~48 km/h while the
-    followers had been injected at 80, and the spacing KPIs measured the map
-    rather than the controller.
-    """
+    """Geometry is not the only precondition for a cruise experiment."""
     with using_carla_module(fake_carla):
         from platoon.config.schema import PlatoonConfig
 

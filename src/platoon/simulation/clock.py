@@ -1,21 +1,4 @@
-"""Simulation clock and determinism enforcement.
-
-Owns the authoritative notion of simulation time and, critically, *verifies*
-it. In synchronous mode CARLA should advance by exactly the configured
-timestep on every tick, but it will silently fail to when:
-
-* the substep budget is misconfigured (validated in the config schema),
-* a frame is dropped because the client stalled past the RPC timeout,
-* another client is connected to the same server and also calling ``tick()``.
-
-That last one is the nasty one: a stray ``manual_control.py`` in another
-terminal will double-advance the world, and nothing in CARLA reports it. Every
-time-derived KPI in this project -- jerk, reaction time, TTC -- would then be
-wrong by a factor that varies through the run.
-
-This class turns all three into a loud :class:`DeterminismError` rather than a
-plausible-looking but invalid dataset.
-"""
+"""Simulation clock and determinism enforcement."""
 
 from __future__ import annotations
 
@@ -53,7 +36,7 @@ class SimClock:
         self._first_elapsed: Optional[float] = None
         self._violations = 0
 
-    # -- advancing ---------------------------------------------------------- #
+    # advancing
     def advance(
         self,
         frame: int,
@@ -127,7 +110,7 @@ class SimClock:
             raise DeterminismError(message)
         _log.warning(message)
 
-    # -- state -------------------------------------------------------------- #
+    # state
     @property
     def tick(self) -> int:
         return self._tick

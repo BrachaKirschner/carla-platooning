@@ -1,21 +1,4 @@
-"""Configuration loading, merging, validation and hashing.
-
-Resolution order (later wins):
-
-1. schema defaults (``RootConfig()``)
-2. base YAML file
-3. any number of overlay YAML files (``includes:`` or explicit overlays)
-4. dotted key/value overrides (``--set control.longitudinal.kp=0.6``)
-
-Two properties make this suitable for research rather than scripting:
-
-* **Unknown keys are an error.** A misspelt key in a sweep file would
-  otherwise leave the default in force and silently produce a run whose
-  parameters do not match its label. This is the most common and most
-  damaging class of experiment bug, so it is made impossible.
-* **The resolved config hashes to a stable digest.** The digest names the run
-  directory, so identical parameters are provably identical runs.
-"""
+"""Configuration loading, merging, validation and hashing."""
 
 from __future__ import annotations
 
@@ -37,9 +20,7 @@ __all__ = ["ConfigManager", "load_config", "config_to_dict", "config_hash"]
 _NoneType = type(None)
 
 
-# --------------------------------------------------------------------------- #
 # Dict <-> dataclass conversion
-# --------------------------------------------------------------------------- #
 def _is_dataclass_type(tp: Any) -> bool:
     return isinstance(tp, type) and dataclasses.is_dataclass(tp)
 
@@ -212,9 +193,7 @@ def config_hash(config: Any, length: int = 8) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:length]
 
 
-# --------------------------------------------------------------------------- #
 # Merging
-# --------------------------------------------------------------------------- #
 def _deep_merge(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> Dict[str, Any]:
     """Recursive dict merge; overlay wins. Lists replace, they do not append."""
     result: Dict[str, Any] = dict(copy.deepcopy(dict(base)))
@@ -247,9 +226,7 @@ def _apply_dotted(data: Dict[str, Any], dotted: str, value: Any) -> None:
     node[parts[-1]] = value
 
 
-# --------------------------------------------------------------------------- #
 # Manager
-# --------------------------------------------------------------------------- #
 class ConfigManager:
     """Loads, merges and validates configuration into a frozen ``RootConfig``."""
 
@@ -258,7 +235,7 @@ class ConfigManager:
         self._sources = tuple(sources)
         self._hash = config_hash(config)
 
-    # -- construction ------------------------------------------------------- #
+    # construction
     @classmethod
     def load(
         cls,
@@ -305,18 +282,7 @@ class ConfigManager:
         sources: list[str],
         seen: set[Path],
     ) -> Dict[str, Any]:
-        """Read a YAML file and merge in its ``includes:`` chain, recursively.
-
-        ``includes:`` lets a scenario file build on a shared base without
-        duplicating it, so a sweep file contains only the keys it sweeps.
-        Resolution is recursive because scenario hierarchies are genuinely
-        layered -- ``phase1_leader_step`` inherits ``phase1_steady_cruise``,
-        which inherits ``default`` -- and a single level of inheritance would
-        force every leaf to re-list the whole chain.
-
-        Include paths are relative to the *including* file, so a directory of
-        scenarios can be moved without rewriting its references.
-        """
+        """Read a YAML file and merge in its ``includes:`` chain, recursively."""
         resolved = path.resolve()
         if resolved in seen:
             chain = " -> ".join(p.name for p in seen) + f" -> {resolved.name}"
@@ -352,7 +318,7 @@ class ConfigManager:
             raise ConfigError(f"{path} must contain a mapping at the top level")
         return data
 
-    # -- accessors ---------------------------------------------------------- #
+    # accessors
     @property
     def config(self) -> RootConfig:
         return self._config

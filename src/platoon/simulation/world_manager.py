@@ -1,16 +1,4 @@
-"""World settings, synchronous mode, weather, and guaranteed restoration.
-
-This class exists to make one failure impossible. When a client enables
-synchronous mode and then dies without restoring it, the CARLA server is left
-waiting forever for a ``tick()`` that will never come. Every subsequent
-connection -- including the CARLA-provided example scripts -- appears to hang
-for no reason, and the usual "fix" is restarting the simulator.
-
-The settings are therefore captured on entry and restored in a ``finally``
-path that runs on normal exit, on exception, and on ``KeyboardInterrupt``. The
-TrafficManager's synchronous flag is restored with them, since it has the same
-failure mode and is easy to forget.
-"""
+"""CARLA world setup, synchronous stepping, and restoration."""
 
 from __future__ import annotations
 
@@ -29,18 +17,9 @@ __all__ = ["WorldManager", "MAX_SPEED_MARGIN_PERCENT", "tm_achievable_speed_kmh"
 
 _log = get_logger(__name__)
 
-#: Most the Traffic Manager's speed margin may be pushed below zero, percent.
-#:
-#: The margin is expressed relative to the road limit, and a NEGATIVE value
-#: authorises exceeding it. This bound stops a very low limit from authorising
-#: a reckless multiple of the road speed -- but it also means a commanded
-#: cruise speed more than this far above the limit is simply unreachable.
-#:
-#: Lives here, with the rest of the Traffic Manager's configuration, because
-#: two unrelated places depend on it and must not drift apart: the leader
-#: agent, which sets the margin and warns when this clamp binds, and the
-#: vehicle factory, which prefers a spawn point on a road fast enough that it
-#: never does.
+#: Most the Traffic Manager's speed margin may be pushed below zero, percent. The margin
+#: is expressed relative to the road limit, and a NEGATIVE value authorises exceeding
+#: it.
 MAX_SPEED_MARGIN_PERCENT = -60.0
 
 
@@ -77,7 +56,7 @@ class WorldManager:
             strict_frames=config.strict_frame_check,
         )
 
-    # -- setup -------------------------------------------------------------- #
+    # setup
     def apply_settings(self) -> None:
         """Enable synchronous mode with a fixed timestep. Idempotent."""
         if self._settings_applied:
@@ -135,13 +114,10 @@ class WorldManager:
     #: constraint.
     _ASSUMED_MIN_ROAD_LIMIT_KMH = 50.0
 
-    #: Hard bound on the global margin. The margin is a percentage of whatever
-    #: the road limit happens to be, so a value sized for a slow section
-    #: authorises a dangerous speed on a fast one: -60%, chosen so an 80 km/h
-    #: target is reachable on a 50 km/h road, permits 144 km/h on a 90 km/h
-    #: road. Measured on Town04, the leader held the commanded speed correctly
-    #: and then left the road on a bend. The per-vehicle absolute speed is the
-    #: real control; this only prevents the default from binding.
+    #: Hard bound on the global margin. The margin is a percentage of whatever the road
+    #: limit happens to be, so a value sized for a slow section authorises a dangerous
+    #: speed on a fast one: -60%, chosen so an 80 km/h target is reachable on a 50 km/h
+    #: road, permits 144 km/h on a 90 km/h road.
     _MAX_GLOBAL_MARGIN_PERCENT = -25.0
 
     def _global_speed_margin_percent(self) -> float:
@@ -153,42 +129,13 @@ class WorldManager:
         return max(self._MAX_GLOBAL_MARGIN_PERCENT, min(0.0, margin))
 
     def _configure_traffic_manager(self) -> None:
-        """Configure the Traffic Manager for a highway platoon.
-
-        Its defaults are tuned for urban traffic: vehicles are held BELOW the
-        road speed limit by a percentage, and they slow for junctions and for
-        each other. Measured live, the leader averaged 15.9 m/s against a
-        commanded 22.2 and dipped to 4.0 -- turning a "constant speed" scenario
-        into a large unscripted disturbance that the followers then chased,
-        which is what destroyed the platoon before the KPI window even opened.
-
-        The global setting is applied here, before any vehicle is spawned, so
-        no vehicle can spend its first seconds under the default.
-        """
+        """Configure the Traffic Manager for a highway platoon."""
         manager = self._traffic_manager
         if manager is not None:
             for description, call in (
-                # Negative = ABOVE the road limit.
-                #
-                # ONLY enough to stop the Traffic Manager's default (which
-                # holds vehicles ~30% BELOW the limit) from capping the
-                # platoon's 80 km/h target. The absolute speed is set
-                # per-vehicle by set_desired_speed; this is a ceiling, not a
-                # target.
-                #
-                # An earlier version used -50%, which on a 90 km/h section
-                # authorises 135 km/h. Combined with lights, signs and other
-                # vehicles all being ignored, the leader drove off the road
-                # within seconds. A 10% margin covers the default without
-                # licensing reckless speed.
-                # Derived from the configured target, not guessed.
-                #
-                # A fixed margin cannot work: it is applied to whatever the
-                # road limit happens to be. Measured on Town04, a -10% margin
-                # on a 60 km/h section capped the leader at exactly 66.0 km/h
-                # against an 80 km/h target, and no per-vehicle setting could
-                # lift it. The margin must be large enough that the target is
-                # reachable on the slowest section the platoon will use.
+                # Negative = ABOVE the road limit. ONLY enough to stop the Traffic
+                # Manager's default (which holds vehicles ~30% BELOW the limit) from
+                # capping the platoon's 80 km/h target.
                 ("allow the configured cruise speed above the road limit",
                  lambda: manager.global_percentage_speed_difference(
                      self._global_speed_margin_percent())),
@@ -243,7 +190,7 @@ class WorldManager:
             raise WorldSetupError(f"could not set weather: {exc}") from exc
         _log.info("weather preset applied: %s", preset)
 
-    # -- ticking ------------------------------------------------------------ #
+    # ticking
     def tick_raw(self) -> int:
         """Advance the server one frame WITHOUT the determinism check.
 
@@ -293,25 +240,12 @@ class WorldManager:
             _log.info("warm-up complete: %d ticks (%.2f s)", count, count * self._clock.dt)
         return count
 
-    # -- spectator ---------------------------------------------------------- #
+    # spectator
     def follow_with_spectator(
         self, actor: Any, height: float = 18.0, back: float = 42.0,
         pitch: float = -14.0, tail: Any = None,
     ) -> None:
-        """Place the spectator camera behind the platoon, for observation.
-
-        Framing the whole platoon rather than a single actor matters: with the
-        camera pinned to the leader, followers holding station 40 m behind sit
-        outside the frame, and a correctly working platoon is indistinguishable
-        from one whose followers never spawned. That is exactly how a healthy
-        run was misread as a failure.
-
-        This is the ONLY spectator implementation. A second one was briefly
-        added to PlatoonPipeline; two controllers writing the same viewport on
-        different tick intervals produced camera jitter and a view that jumped
-        between vehicles. The camera is a simulation concern, and it belongs
-        here.
-        """
+        """Place the spectator camera behind the platoon, for observation."""
         carla = get_carla()
         try:
             transform = actor.get_transform()
@@ -351,7 +285,7 @@ class WorldManager:
         except Exception as exc:  # pragma: no cover - cosmetic only
             _log.debug("could not move the spectator: %s", exc)
 
-    # -- teardown ----------------------------------------------------------- #
+    # teardown
     def restore_settings(self) -> None:
         """Restore the world to its pre-run settings. Idempotent, never raises.
 
@@ -390,7 +324,7 @@ class WorldManager:
     def __exit__(self, *exc_info: object) -> None:
         self.restore_settings()
 
-    # -- accessors ---------------------------------------------------------- #
+    # accessors
     @property
     def world(self) -> Any:
         return self._world

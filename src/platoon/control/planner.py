@@ -1,17 +1,4 @@
-"""Behaviour planning.
-
-Phase 1 provides :class:`FixedModePlanner`: it always reports
-``PLATOON_FOLLOW`` and simply converts the spacing policy and cruise target
-into a :class:`Decision`. Phase 5 replaces it with the full finite-state
-machine.
-
-This is not a placeholder to be deleted later. Routing Phase 1 through the
-:class:`platoon.core.interfaces.BehaviorPlanner` interface from the start means
-the controller never reads the spacing policy directly, so the FSM drops in
-without touching a line of control code. It also survives as the Phase 6
-control condition -- "no tactical logic" -- against which the FSM's
-contribution is measured.
-"""
+"""Behaviour planning."""
 
 from __future__ import annotations
 
@@ -77,33 +64,7 @@ class FixedModePlanner:
 
 
 class CommAwarePlanner:
-    """Switches between cooperative and degraded spacing on link health.
-
-    The first component whose decision depends on the communication link, and
-    the reason the spacing policy was separated from the controller in Phase 1.
-
-    Losing V2V removes the predecessor-acceleration feedforward, and a
-    controller without that term is not string stable at 0.6 s headway. The
-    correct response is not to keep following at the same distance and hope,
-    but to **widen the gap** until the sensor-only controller is stable again --
-    which is exactly what ``spacing.degraded_time_headway_s`` encodes.
-
-    Two details make the switch usable rather than merely correct.
-
-    **Hysteresis in time, not in a threshold.** Toggling the headway on every
-    momentary dropout would command a metres-scale setpoint change at the
-    dropout rate, which the vehicle would chase with visible acceleration. The
-    planner therefore requires the link to be lost for ``degrade_after_s``
-    before widening, and healthy for ``recover_after_s`` before closing back
-    up. The recovery delay is deliberately the longer of the two: reopening the
-    gap is cheap and safe, closing it is neither.
-
-    **The transition is rate limited by the spacing policy itself**, not by a
-    separate mechanism. Because the target gap is a continuous function of the
-    current headway, ramping the headway between the two values produces a
-    smooth setpoint the existing controller already handles, with no special
-    case in the control law.
-    """
+    """Switches between cooperative and degraded spacing on link health."""
 
     def __init__(
         self,
@@ -113,17 +74,14 @@ class CommAwarePlanner:
         recover_after_s: float = 3.0,
         gap_transition_rate: float = 1.0,
     ) -> None:
-        """
-        Args:
-            spacing_config: Supplies both the nominal and degraded headways.
-            target_speed: Cruise speed for the speed governor, m/s.
-            degrade_after_s: Sustained link loss before widening.
-            recover_after_s: Sustained link health before closing back up.
-            gap_transition_rate: Maximum rate of change of the commanded
-                *gap*, m/s. Expressed in gap units rather than headway units
-                because that is what the follower's authority constrains: to
-                open the gap at r m/s it must hold an r m/s speed deficit, and
-                a comfort-limited vehicle cannot establish an arbitrary one.
+        """Args: spacing_config: Supplies both the nominal and degraded headways.
+        target_speed: Cruise speed for the speed governor, m/s. degrade_after_s:
+        Sustained link loss before widening. recover_after_s: Sustained link health
+        before closing back up. gap_transition_rate: Maximum rate of change of the
+        commanded *gap*, m/s. Expressed in gap units rather than headway units because
+        that is what the follower's authority constrains: to open the gap at r m/s it
+        must hold an r m/s speed deficit, and a comfort-limited vehicle cannot establish
+        an arbitrary one.
         """
         self._config = spacing_config
         self._nominal = build_spacing_policy(spacing_config, degraded=False)
@@ -229,7 +187,7 @@ class CommAwarePlanner:
         limit = (self._gap_rate / speed) * dt
         self._headway += max(-limit, min(limit, delta))
 
-    # -- accessors ---------------------------------------------------------- #
+    # accessors
     @property
     def headway(self) -> float:
         """The headway currently commanded, mid-ramp included."""

@@ -1,42 +1,4 @@
-"""Radar + V2V fusion.
-
-Same ``StateEstimator`` interface as Phases 1 and 2, so no controller changes.
-What it adds is the predecessor's **acceleration**, which radar cannot measure
-and which the CACC feedforward in Phase 4 requires.
-
-Time alignment is the hard part
--------------------------------
-Three timestamps are involved and they are all different:
-
-* the V2V message describes the sender at ``t_send``;
-* it becomes usable at ``t_recv = t_send + latency``;
-* the radar return describes a third instant, and the controller acts at
-  ``now``.
-
-Fusing them as if simultaneous introduces an error of roughly
-``0.5 * a_rel * dt^2`` in position and ``a_rel * dt`` in velocity, where ``dt``
-is the message age. At 100 ms age and 4 m/s^2 of relative deceleration that is
-0.4 m/s of velocity error — and it appears *exactly* during hard braking, the
-one situation where the estimate must be trusted. A naive implementation is
-therefore not merely imprecise; it is wrong when it matters and right when it
-does not, which is the hardest kind of defect to notice.
-
-Every V2V message is therefore **extrapolated to the current time** under a
-constant-acceleration model before it is used, and the extrapolation interval
-is recorded in telemetry so the correction can be audited rather than trusted.
-
-What each source contributes
-----------------------------
-* **Radar** — range and range rate, measured directly, high rate, no
-  communication dependency. This remains the primary spacing source.
-* **V2V** — the predecessor's acceleration and its own speed, unavailable to
-  radar at any rate.
-
-The gap itself is deliberately **not** taken from V2V position differencing.
-Two GNSS fixes differenced compound both errors into the spacing estimate,
-producing metre-level noise on a quantity radar measures to centimetres. V2V
-position is used only as a cross-check and to detect association failures.
-"""
+"""Radar and V2V state fusion with time alignment."""
 
 from __future__ import annotations
 
@@ -71,15 +33,7 @@ class FusionDiagnostics:
 
 
 class FusedStateEstimator:
-    """Radar for spacing, V2V for the predecessor's intent.
-
-    Satisfies :class:`platoon.core.interfaces.StateEstimator`.
-
-    Composes rather than replaces :class:`SensorStateEstimator`. The radar path
-    is unchanged and independently tested, so a fusion regression cannot be
-    confused with a perception regression, and disabling V2V yields exactly the
-    Phase 2 behaviour rather than an approximation of it.
-    """
+    """Radar for spacing, V2V for the predecessor's intent."""
 
     def __init__(
         self,
@@ -109,7 +63,7 @@ class FusedStateEstimator:
         self._comm = CommStatus(t=0.0, quality=CommQuality.LOST)
         self._diagnostics = FusionDiagnostics()
 
-    # -- interface ---------------------------------------------------------- #
+    # interface
     def predict(self, dt: float) -> None:
         self._radar_estimator.predict(dt)
 
@@ -135,11 +89,11 @@ class FusedStateEstimator:
             )
             return ego, radar_state
 
-        # --- time alignment ------------------------------------------------
+        # time alignment
         age = now - message.t_send
         speed, accel, applied = self._extrapolate(message, age)
 
-        # --- cross-check ---------------------------------------------------
+        # cross-check
         # V2V position differencing is far too noisy to *measure* the gap, but
         # it is more than good enough to notice that the radar is tracking
         # something several metres from where the predecessor says it is --
@@ -196,7 +150,7 @@ class FusedStateEstimator:
             staleness=max(radar_state.staleness, age),
         )
 
-    # -- internals ---------------------------------------------------------- #
+    # internals
     def _absorb(self, messages: Sequence[V2VMessage]) -> None:
         """Keep the freshest message from the tracked predecessor.
 
@@ -228,26 +182,10 @@ class FusedStateEstimator:
     def _extrapolate(
         self, message: V2VMessage, age: float
     ) -> Tuple[float, float, float]:
-        """Propagate the sender's state forward to the current time.
-
-        Returns ``(speed, accel, applied_interval)``.
-
-        Constant acceleration over the message age. Higher-order extrapolation
-        is not justified: jerk is not transmitted, and over the 50–150 ms ages
-        involved the quadratic term already dominates any cubic correction.
-
-        The extrapolation is *capped* at the staleness threshold. Beyond that,
-        propagating a constant acceleration compounds an increasingly wrong
-        assumption — a predecessor braking at 4 m/s^2 does not continue for a
-        full second — and the resulting confident-but-wrong estimate is more
-        dangerous than an admittedly stale one.
-        """
+        """Propagate the sender's state forward to the current time."""
         capped_age = min(age, self._v2v_cfg.staleness_threshold_s)
         speed = message.speed + message.accel * capped_age
-        # The applied interval is returned, not the raw age. Telemetry must
-        # report what the code did: reporting the uncapped age made the audit
-        # trail claim a 500 ms extrapolation that never happened, which is a
-        # worse defect than the behaviour bug it resembles.
+        # Return the capped interval so telemetry matches the applied estimate.
         return max(0.0, speed), message.accel, capped_age
 
     def _gap_from_positions(self, ego: EgoState, message: V2VMessage) -> float:
@@ -261,12 +199,10 @@ class FusedStateEstimator:
         longitudinal = dx * math.cos(ego.heading) + dy * math.sin(ego.heading)
         if longitudinal <= 0.0:
             return float("nan")
-        # Both vehicles' half-lengths. The predecessor's is not transmitted, so
-        # the ego's is used for both -- acceptable for a threshold test on a
-        # matched-vehicle platoon, and stated rather than hidden.
+        # Matched vehicles allow the ego half-length to stand in for both.
         return longitudinal - 2.0 * self._ego.extent_x
 
-    # -- comm status --------------------------------------------------------- #
+    # comm status
     def set_comm_status(self, status: CommStatus) -> None:
         """Publish the channel's health, used for the DEGRADED decision."""
         self._comm = status

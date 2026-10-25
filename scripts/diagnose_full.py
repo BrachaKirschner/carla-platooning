@@ -1,35 +1,5 @@
 #!/usr/bin/env python3
-"""Full-stack diagnostic: find exactly which subsystem is failing, and why.
-
-Written after repeated remote diagnoses from summary tables turned out wrong.
-This runs a live CARLA simulation and instruments **every stage of the control
-chain independently**, so the failing stage is identified by measurement rather
-than inference.
-
-The chain, in order. Each stage is checked against the one before it, so the
-FIRST stage that disagrees with its input is the fault; everything after it is
-a consequence.
-
-    1. WORLD      is the simulation stepping deterministically?
-    2. SPAWN      are the vehicles where they should be, in one lane?
-    3. LEADER     is it moving, on the road, at the commanded speed?
-    4. TRUTH      what is the real distance between the vehicles?
-    5. GAP        does the project's gap measurement agree with the truth?
-    6. SETPOINT   is the target gap what the headway policy says?
-    7. ERROR      is the controller's error = gap - target?
-    8. COMMAND    does the PID produce a sensible acceleration for that error?
-    9. PEDALS     does the mapper turn that acceleration into throttle/brake?
-   10. RESPONSE   does the vehicle actually accelerate as commanded?
-   11. LATERAL    is the follower tracking the path laterally?
-   12. GOVERNOR   is the safety governor intervening, and was it right to?
-
-Run it, then paste the whole output. It is designed to be pasted.
-
-Usage:
-    python scripts/diagnose_full.py
-    python scripts/diagnose_full.py --ticks 1200
-    python scripts/diagnose_full.py --offline      # sanity-check the tool itself
-"""
+"""Trace a platoon run and report the first failing control stage."""
 
 from __future__ import annotations
 
@@ -99,14 +69,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--config",
                         default=str(_ROOT / "configs" / "scenarios"
                                     / "phase1_steady_cruise.yaml"))
-    parser.add_argument("--ticks", type=int, default=1200)
+    parser.add_argument(
+        "--ticks", type=int, default=None,
+        help="override the scenario duration (default: use its configured max_ticks)",
+    )
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--set", dest="overrides", action="append", default=[])
     args = parser.parse_args(argv)
 
-    overrides = list(args.overrides) + [
-        "logging.console_level=ERROR", f"simulation.max_ticks={args.ticks}",
-    ]
+    overrides = list(args.overrides) + ["logging.console_level=ERROR"]
+    if args.ticks is not None:
+        overrides.append(f"simulation.max_ticks={args.ticks}")
     try:
         manager = ConfigManager.load(args.config, set_args=overrides)
     except PlatoonError as exc:
@@ -215,7 +188,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         if index == 0:
                             continue
 
-                        # --- 4. TRUTH: straight-line centre distance ---------
+                        # 4. TRUTH: straight-line centre distance
                         follower_tf = vehicles[index].actor.get_transform()
                         ahead_tf = vehicles[index - 1].actor.get_transform()
                         centre = math.hypot(
@@ -226,14 +199,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                             - vehicles[index - 1].extent_x
                         truth_gap.setdefault(index, []).append(true_gap)
 
-                        # --- 5. GAP: what the project measured ---------------
+                        # 5. GAP: what the project measured
                         if record.gap is not None and math.isfinite(record.gap):
                             measured_gap.setdefault(index, []).append(record.gap)
                             gap_disagreement.setdefault(index, []).append(
                                 record.gap - true_gap
                             )
 
-                        # --- 6/7. SETPOINT and ERROR ------------------------
+                        # 6/7. SETPOINT and ERROR
                         if record.target_gap is not None:
                             expected = (
                                 config.spacing.standstill_gap_m
@@ -247,7 +220,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     record.gap - record.target_gap
                                 )
 
-                        # --- 8/9/10. COMMAND, PEDALS, RESPONSE --------------
+                        # 8/9/10. COMMAND, PEDALS, RESPONSE
                         if record.desired_accel is not None:
                             desired_accel.setdefault(index, []).append(
                                 record.desired_accel
@@ -342,7 +315,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                     + config.spacing.time_headway_s
                     * config.platoon.target_cruise_kmh / 3.6)
 
-    # ---------------------------------------------------------------- #
     print(f"\n{BOLD}0. LAUNCH{RESET}  "
           f"{DIM}the first seconds, before the KPI window{RESET}\n")
     for index in sorted(launch):
@@ -411,7 +383,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"leader mean {mean_leader:.2f} m/s vs cap {cap:.2f} m/s",
         )
 
-    # ---------------------------------------------------------------- #
     print(f"\n{BOLD}3. GAP MEASUREMENT{RESET}  "
           f"{DIM}does the project's gap match reality?{RESET}\n")
     for index in followers:
@@ -429,7 +400,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             else "no samples",
         )
 
-    # ---------------------------------------------------------------- #
     print(f"\n{BOLD}4. SETPOINT{RESET}  "
           f"{DIM}is the target gap what the policy says?{RESET}\n")
     for index in followers:
@@ -440,7 +410,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"worst deviation {max(errors):.2f} m" if errors else "no samples",
         )
 
-    # ---------------------------------------------------------------- #
     print(f"\n{BOLD}5. TRACKING{RESET}  {DIM}is the platoon holding station?{RESET}\n")
     for index in followers:
         errors = control_error.get(index, [])
@@ -454,7 +423,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"(target {expected_gap:.1f} m)",
         )
 
-    # ---------------------------------------------------------------- #
     print(f"\n{BOLD}6. CONTROLLER{RESET}  "
           f"{DIM}does the command make sense for the error?{RESET}\n")
     for index in followers:
@@ -479,7 +447,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"       {DIM}follower {index}: never more than 5 m behind"
                   f"{RESET}")
 
-    # ---------------------------------------------------------------- #
     print(f"\n{BOLD}7. ACTUATION{RESET}  "
           f"{DIM}does the vehicle do what it was told?{RESET}\n")
     for index in followers:
@@ -503,7 +470,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             _pct(sat) < 50.0, f"{_pct(sat):.0f}% of ticks at full throttle",
         )
 
-    # ---------------------------------------------------------------- #
     print(f"\n{BOLD}8. SPEED{RESET}  {DIM}can the follower keep up at all?{RESET}\n")
     for index in followers:
         follower_speeds = speeds.get(index, [])
@@ -517,7 +483,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"follower {mean_follower:.2f} vs leader {mean_leader:.2f} m/s",
         )
 
-    # ---------------------------------------------------------------- #
     print(f"\n{BOLD}9. LATERAL{RESET}  {DIM}is it staying in lane?{RESET}\n")
     for index in followers:
         errors = [abs(v) for v in cross_track.get(index, [])]
@@ -528,7 +493,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             max(errors) < 1.0, f"worst {max(errors):.2f} m",
         )
 
-    # ---------------------------------------------------------------- #
     print(f"\n{BOLD}10. GOVERNOR{RESET}  {DIM}how often did safety intervene?{RESET}\n")
     for index in followers:
         flags = overridden.get(index, [])
@@ -537,7 +501,38 @@ def main(argv: Optional[List[str]] = None) -> int:
             _pct(flags) < 5.0, f"{_pct(flags):.1f}% of ticks overridden",
         )
 
-    # ---------------------------------------------------------------- #
+    # A KPI result is invalid when the experiment stopped following its
+    # independent input or the actors collided. These checks are deliberately
+    # stricter than the descriptive controller checks above.
+    target_speed = config.platoon.target_cruise_kmh / 3.6
+    # Acceptance statistics use the same post-settling window as every other
+    # KPI.  ``leader_profile`` deliberately includes launch for the narrated
+    # trace above; counting those acceleration ticks here made a shorter,
+    # otherwise cleaner run fail merely because launch occupied a larger
+    # fraction of it.
+    slow_ticks = sum(1 for speed in leader_speed if speed < 0.85 * target_speed)
+    findings.check(
+        "validity", "leader remains within 15% of commanded speed",
+        slow_ticks <= max(2, int(0.05 * len(leader_speed))),
+        f"{slow_ticks}/{len(leader_speed)} post-settling ticks below 85% of target",
+    )
+    all_gaps = [gap for values in truth_gap.values() for gap in values]
+    findings.check(
+        "validity", "no negative physical bumper gap",
+        bool(all_gaps) and min(all_gaps) >= 0.0,
+        f"minimum physical gap {min(all_gaps):+.3f} m" if all_gaps
+        else "no physical gap samples",
+    )
+    all_heading = [
+        abs(value) for values in heading_delta.values() for value in values
+    ]
+    findings.check(
+        "validity", "vehicles remain directionally aligned",
+        bool(all_heading) and max(all_heading) < 90.0,
+        f"maximum heading delta {max(all_heading):.1f} deg" if all_heading
+        else "no heading samples",
+    )
+
     print(f"\n{DIM}{'=' * 78}{RESET}")
     print(f"{BOLD}VERDICT{RESET}\n")
     failure = findings.first_failure()

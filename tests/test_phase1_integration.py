@@ -1,9 +1,4 @@
-"""Phase 1 end-to-end: closed-loop control against the fake CARLA server.
-
-Verifies the properties the Phase 1 exit criteria depend on, using the same
-production code path a live run takes, with only the ``carla`` module
-substituted.
-"""
+"""Phase 1 end-to-end: closed-loop control against the fake CARLA server."""
 
 from __future__ import annotations
 
@@ -24,6 +19,7 @@ from platoon.agents.platoon import PlatoonPipeline
 from platoon.config.manager import ConfigManager
 from platoon.core.exceptions import ConfigValidationError
 from platoon.core.measurements import CollisionEvent
+from platoon.core.types import EgoState
 from platoon.estimation.ground_truth import GroundTruthEstimator
 from platoon.scenarios.leader_profile import LeaderProfile
 from platoon.sensors.factory import attach_sensors
@@ -72,11 +68,9 @@ def _run(tmp: str, config: str = "phase1_steady_cruise.yaml",
     return run_dir, summary, traces
 
 
-# --------------------------------------------------------------------------- #
 # Closed-loop behaviour
-# --------------------------------------------------------------------------- #
 def test_followers_converge_to_the_desired_gap():
-    """The headline Phase 1 result: gap error converges towards zero."""
+    """Gap error should converge towards zero."""
     with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
         _run_dir, summary, traces = _run(tmp)
         for index, stats in summary["per_follower"].items():
@@ -155,9 +149,7 @@ def test_kpi_window_excludes_the_spawn_transient():
         assert summary["kpi_window_ticks"] < summary["ticks"]
 
 
-# --------------------------------------------------------------------------- #
 # Telemetry completeness
-# --------------------------------------------------------------------------- #
 def test_control_columns_are_populated():
     """Phase 1's schema obligation: every control signal now has data."""
     with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
@@ -187,9 +179,7 @@ def test_run_metadata_records_the_kpi_summary():
         assert metadata["kpi"]["per_follower"]
 
 
-# --------------------------------------------------------------------------- #
 # Determinism
-# --------------------------------------------------------------------------- #
 def test_closed_loop_runs_are_reproducible():
     """Feedback control amplifies any non-determinism, so this is a stronger
     check than the open-loop Phase 0 equivalent."""
@@ -203,9 +193,7 @@ def test_closed_loop_runs_are_reproducible():
     assert len(first) > 50
 
 
-# --------------------------------------------------------------------------- #
 # Leader profiles
-# --------------------------------------------------------------------------- #
 def test_leader_profiles_produce_their_specified_trajectories():
     from platoon.config.schema import LeaderConfig
 
@@ -234,6 +222,8 @@ def test_leader_profiles_produce_their_specified_trajectories():
     )
     assert math.isclose(sine.target_speed(5.0), 21.0, abs_tol=1e-6)   # quarter period
     assert math.isclose(sine.target_speed(15.0), 19.0, abs_tol=1e-6)
+    assert math.isclose(sine.target_accel(0.0), math.pi / 10.0, abs_tol=1e-6)
+    assert math.isclose(sine.target_accel(5.0), 0.0, abs_tol=1e-6)
 
 
 def test_leader_profile_start_time_is_relative_to_the_end_of_warmup():
@@ -264,9 +254,7 @@ def test_over_driven_sine_excitation_is_rejected():
     )
 
 
-# --------------------------------------------------------------------------- #
 # Estimator interface
-# --------------------------------------------------------------------------- #
 def test_ground_truth_estimator_satisfies_the_interface():
     """Phase 1 feeds exact state THROUGH the estimator interface, so Phase 2
     swaps in real sensing without touching any controller."""
@@ -292,15 +280,42 @@ def test_ground_truth_estimator_satisfies_the_interface():
             assert leader_rel.gap == math.inf
 
 
-def test_required_metrics_are_all_reported():
-    """The brief names metrics that a summary must contain.
+def test_ground_truth_range_rate_is_lane_relative_through_a_curve():
+    """Equal-speed trucks on one curved lane have zero longitudinal closing.
 
-    Gap RMSE, the percentage of time inside the stability band, the energy
-    proxy, safety-intervention durations and controller computation time were
-    all specified and none was computed. A missing metric is indistinguishable
-    from a metric that is zero, so their presence is asserted rather than
-    assumed.
+    Their world velocity vectors can differ by tens of degrees, so projecting
+    one onto the other's heading creates a large false closing rate.
     """
+    class StubVehicle:
+        def __init__(self, vehicle_id, name, state):
+            self.id = vehicle_id
+            self.name = name
+            self._state = state
+
+        def get_ground_truth(self, _now):
+            return self._state
+
+        def gap_to(self, _other):
+            return 21.0
+
+    speed = 22.0
+    follower = StubVehicle(2, "follower", EgoState(
+        t=0.0, position=(0.0, 0.0, 0.0), heading=0.0, speed=speed,
+        velocity=(speed, 0.0, 0.0), accel=0.0,
+    ))
+    predecessor = StubVehicle(1, "predecessor", EgoState(
+        t=0.0, position=(20.0, 10.0, 0.0), heading=math.pi / 4.0,
+        speed=speed,
+        velocity=(speed / math.sqrt(2.0), speed / math.sqrt(2.0), 0.0),
+        accel=0.0,
+    ))
+
+    _ego, relative = GroundTruthEstimator(follower, predecessor).update(0.0)
+    assert math.isclose(relative.range_rate, 0.0, abs_tol=1e-12)
+
+
+def test_required_metrics_are_all_reported():
+    """The brief names metrics that a summary must contain."""
     with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
         _run_dir, summary, _traces = _run(tmp)
 
@@ -345,9 +360,7 @@ def test_constant_distance_is_string_unstable_under_a_step():
     )
 
 
-# --------------------------------------------------------------------------- #
 # The leader's Traffic Manager speed authority, and how it is measured
-# --------------------------------------------------------------------------- #
 class _StubActor:
     """The two calls _update_speed_margin makes on the leader's actor."""
 
@@ -518,19 +531,9 @@ def test_a_leader_tracking_its_profile_is_not_reported():
     assert "shortfall" not in " ".join(capture.messages).lower()
 
 
-# --------------------------------------------------------------------------- #
 # Collisions as a reported outcome
-# --------------------------------------------------------------------------- #
 def test_a_collision_reaches_the_telemetry_and_the_summary():
-    """"Did the platoon actually crash" must be recorded, not inferred.
-
-    TelemetryRecord.collision existed but nothing ever populated it, so every
-    run wrote the column empty and no KPI could see it. The only evidence of a
-    crash was min_gap going negative -- and that has an innocent second cause:
-    the bumper-to-bumper projection also goes negative when a follower falls
-    far behind on a bend (utils.geometry.bumper_to_bumper_gap). A safety study
-    cannot leave its headline outcome ambiguous with a geometry artefact.
-    """
+    """"Did the platoon actually crash" must be recorded, not inferred."""
     with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
         manager = ConfigManager.load(
             str(_SCENARIOS / "phase1_steady_cruise.yaml"),
@@ -581,15 +584,7 @@ def test_a_collision_reaches_the_telemetry_and_the_summary():
 
 
 def test_a_leader_dragged_off_its_profile_before_the_kpi_window_is_reported():
-    """The fault that actually occurred, and that the window gate hid.
-
-    Measured on Town04/0.9.16: with the leader on Traffic Manager autopilot,
-    it was pulled from 21.95 m/s to 9.74 m/s within 2 s of the start while
-    commanding full throttle, the followers ran into it, and it had recovered
-    before the 15 s KPI window opened -- so min_gap reported a healthy 11.59 m
-    and nothing flagged the run. Arming the check when the leader has once
-    reached its target catches this wherever in the run it happens.
-    """
+    """The fault that actually occurred, and that the window gate hid."""
     capture = _CaptureHandler()
     logger = logging.getLogger("platoon.agents.platoon")
     logger.addHandler(capture)

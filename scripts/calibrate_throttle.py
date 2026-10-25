@@ -1,34 +1,5 @@
 #!/usr/bin/env python3
-"""Fit the longitudinal inverse model to the actual vehicle.
-
-The mapper's feedforward inverts a five-coefficient model of the vehicle's
-longitudinal response. The schema ships order-of-magnitude defaults, which are
-deliberately not assumed correct: a mismatched model leaves the residual inner
-loop doing work it should not have to, and shows up as transient overshoot on
-every aggressive demand.
-
-This script measures the real response and fits the coefficients.
-
-Procedure
----------
-1. **Coast.** Accelerate to top speed, release both pedals, and record
-   ``a(v)`` while the vehicle decelerates. Least-squares fit of
-   ``-a = roll_c0 + drag_c2 * v^2`` gives the resistance terms.
-2. **Throttle.** From rest, hold full throttle and record ``a(v)`` across the
-   whole speed range in a single pass. Subtracting the fitted coast term gives
-   the tractive contribution, from which ``a_max_0`` (the low-speed, torque
-   limited plateau) and ``specific_power`` (the high-speed, power limited
-   branch) are fitted on their respective regions.
-3. **Brake.** From top speed, apply several brake levels and fit
-   ``brake_authority`` from ``(a_coast - a) / brake``.
-
-The fit is validated by predicting the held-out intermediate throttle levels
-and reporting the RMS residual, so a bad fit is visible rather than silent.
-
-Usage:
-    python scripts/calibrate_throttle.py --offline --out calibration/offline.json
-    python scripts/calibrate_throttle.py --out calibration/firetruck.json
-"""
+"""Fit the longitudinal inverse model to the actual vehicle."""
 
 from __future__ import annotations
 
@@ -45,7 +16,9 @@ _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT / "src"))
 
 from platoon.config.manager import ConfigManager                     # noqa: E402
+from platoon.control.lateral import PurePursuitController            # noqa: E402
 from platoon.control.mapper import LongitudinalModel                 # noqa: E402
+from platoon.control.path import LaneCentrePath                      # noqa: E402
 from platoon.core.exceptions import PlatoonError                     # noqa: E402
 from platoon.core.types import ControlCommand                        # noqa: E402
 from platoon.simulation.simulation_manager import SimulationManager  # noqa: E402
@@ -67,23 +40,51 @@ def _offline_context():
 
 
 def _collect(sim, throttle: float, brake: float, ticks: int,
-             settle: int, min_speed: float = 0.0) -> List[Sample]:
+             settle: int, lateral_config, dt: float,
+             min_speed: float = 0.0) -> List[Sample]:
     """Hold a pedal pair and record ``(v, a)`` samples.
 
     The first ``settle`` ticks are discarded: the drivetrain takes several
     steps to reach the commanded operating point, and including that transient
     would bias the fit towards the transition rather than the steady response.
     """
-    command = ControlCommand(throttle=throttle, brake=brake)
     samples: List[Sample] = []
     vehicle = sim.leader
+    # Each manoeuvre receives a fresh route anchored at its current position.
+    # A calibration run covers several kilometres around Town04; the former
+    # heading-only correction ignored lateral displacement and eventually put
+    # the truck into a barrier.  Those impact/departure accelerations produced
+    # an impossible 3 m/s^2 rolling-resistance fit.  Use the same validated
+    # lane-centre path and Pure Pursuit controller as the experiment itself.
+    path = LaneCentrePath(sim.world.get_map(), lateral_config, horizon_m=800.0)
+    lateral = PurePursuitController(lateral_config)
     for i in range(ticks):
-        snapshot = sim.tick()
+        ego = vehicle.get_ground_truth(sim.clock.sim_time)
+        steer = lateral.compute(ego, path, dt)
+        command = ControlCommand(
+            throttle=throttle, brake=brake, steer=steer
+        )
+        # CARLA applies this command during the following fixed step.  Reading
+        # the state before the tick pairs the sample with the previous pedal
+        # command and can turn a transition impulse into a calibration point.
         vehicle.apply_control(command)
+        snapshot = sim.tick()
         state = vehicle.get_ground_truth(snapshot.sim_time)
-        if i >= settle and state.speed >= min_speed:
+        on_route = (
+            lateral.diagnostics.path_available
+            and abs(lateral.diagnostics.cross_track_error) <= 1.5
+        )
+        # Reject collision/gear impulses from the model fit while retaining
+        # genuine low-speed brake nonlinearity for the brake-specific fitter.
+        plausible = (
+            -20.0 <= state.accel <= 1.0
+            if brake > 0.0
+            else -2.0 <= state.accel <= 6.0
+        )
+        if (i >= settle and state.speed >= min_speed
+                and on_route and plausible):
             samples.append((state.speed, state.accel, throttle, brake))
-        if brake > 0.0 and state.speed < 0.5:
+        if brake > 0.0 and i >= settle and state.speed < 0.5:
             break
     return samples
 
@@ -91,16 +92,7 @@ def _collect(sim, throttle: float, brake: float, ticks: int,
 def _bin_by_speed(
     speeds: np.ndarray, values: np.ndarray, bins: int = 40
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Average ``values`` into uniform speed bins.
-
-    Essential, not cosmetic. The sweep is sampled in *time*, and a vehicle
-    spends far longer near its top speed (where acceleration is small) than at
-    low speed. Fitting the raw samples therefore weights the high-speed tail by
-    an order of magnitude more than the torque-limited region, and the
-    low-speed plateau -- the very coefficient being fitted -- is drowned out.
-    Binning by speed restores uniform weighting across the operating range and
-    incidentally averages out measurement noise.
-    """
+    """Average ``values`` into uniform speed bins."""
     lo, hi = float(np.min(speeds)), float(np.max(speeds))
     if hi - lo < 1e-6:
         return speeds, values
@@ -128,16 +120,7 @@ def _fit_coast(samples: Sequence[Sample]) -> Tuple[float, float]:
 def _fit_traction(
     samples: Sequence[Sample], roll_c0: float, drag_c2: float
 ) -> Tuple[float, float]:
-    """Jointly fit ``a_open(v) = min(a_max_0, specific_power / v)``.
-
-    The two coefficients are coupled through the crossover speed
-    ``v_c = specific_power / a_max_0``, so they cannot be fitted
-    independently. A coarse-to-fine grid search over both is used rather than
-    a gradient method: the objective is non-smooth at the crossover, which is
-    exactly where a gradient method stalls, and the parameter space is small
-    enough that exhaustive search is both fast and guaranteed to find the
-    global optimum.
-    """
+    """Jointly fit ``a_open(v) = min(a_max_0, specific_power / v)``."""
     speeds = np.array([s[0] for s in samples])
     accel = np.array([s[1] for s in samples])
     # Full-throttle NET acceleration minus the (negative) resistance leaves the
@@ -175,18 +158,26 @@ def _fit_traction(
 def _fit_brake(
     samples: Sequence[Sample], roll_c0: float, drag_c2: float
 ) -> float:
-    """``brake_authority = mean((a_coast - a) / brake)``."""
+    """Estimate brake authority after rejecting non-physical transients."""
     values, speeds = [], []
     for speed, accel, _throttle, brake in samples:
         if brake <= 0.05:
             continue
         coast = -(roll_c0 + drag_c2 * speed * speed)
-        values.append((coast - accel) / brake)
-        speeds.append(speed)
+        authority = (coast - accel) / brake
+        # A Carlacola cannot produce hundreds of m/s².  Such values indicate
+        # a collision, gear/settling transient, or a command/state mismatch;
+        # accepting them poisons the inverse model.
+        if -2.0 <= authority <= 20.0 and -20.0 <= accel <= 5.0:
+            values.append(authority)
+            speeds.append(speed)
     if not values:
-        return 6.0
+        raise ValueError("no physically plausible brake samples")
     _centres, binned = _bin_by_speed(np.array(speeds), np.array(values), bins=20)
-    return float(np.mean(binned))
+    authority = float(np.median(binned))
+    if not 0.5 <= authority <= 20.0:
+        raise ValueError(f"fitted brake authority is implausible: {authority:.3f}")
+    return authority
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -202,7 +193,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "experiment.name=throttle_calibration",
         # A long single run: the sweep is a sequence of manoeuvres, not
         # separate simulations, so the vehicle state carries across stages.
-        "simulation.max_ticks=20000",
+        "simulation.max_ticks=5000",
         "platoon.size=2",
         "platoon.initial_speed_kmh=0.0",
         "control.safety_monitor=passthrough",
@@ -231,20 +222,40 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # Only the lead vehicle is exercised; the second is spawned
                 # because the platoon schema requires >= 2 and is left parked.
                 print(f"{DIM}  stage 1/4  full throttle 0 -> top speed{RESET}")
-                throttle_samples = _collect(sim, 1.0, 0.0, ticks=1200, settle=10)
+                lateral_cfg = manager.config.control.lateral
+                dt = manager.config.simulation.fixed_delta_seconds
+                throttle_samples = _collect(
+                    sim, 1.0, 0.0, ticks=400, settle=10,
+                    lateral_config=lateral_cfg, dt=dt,
+                )
 
                 print(f"{DIM}  stage 2/4  coast down{RESET}")
-                coast_samples = _collect(sim, 0.0, 0.0, ticks=900, settle=10, min_speed=2.0)
+                coast_samples = _collect(
+                    sim, 0.0, 0.0, ticks=400, settle=10,
+                    lateral_config=lateral_cfg, dt=dt, min_speed=2.0,
+                )
 
                 print(f"{DIM}  stage 3/4  intermediate throttle (held out){RESET}")
                 for level in (0.25, 0.50, 0.75):
-                    _collect(sim, 0.0, 0.6, ticks=200, settle=0)      # slow down
-                    holdout += _collect(sim, level, 0.0, ticks=400, settle=15)
+                    _collect(
+                        sim, 0.0, 0.6, ticks=80, settle=0,
+                        lateral_config=lateral_cfg, dt=dt,
+                    )  # slow down
+                    holdout += _collect(
+                        sim, level, 0.0, ticks=200, settle=15,
+                        lateral_config=lateral_cfg, dt=dt,
+                    )
 
                 print(f"{DIM}  stage 4/4  brake levels{RESET}")
                 for level in (0.2, 0.4, 0.8):
-                    _collect(sim, 1.0, 0.0, ticks=500, settle=0)      # speed up
-                    brake_samples += _collect(sim, 0.0, level, ticks=200, settle=8)
+                    _collect(
+                        sim, 1.0, 0.0, ticks=250, settle=0,
+                        lateral_config=lateral_cfg, dt=dt,
+                    )  # speed up
+                    brake_samples += _collect(
+                        sim, 0.0, level, ticks=100, settle=8,
+                        lateral_config=lateral_cfg, dt=dt,
+                    )
         except PlatoonError as exc:
             print(f"\n{RED}calibration run failed:{RESET} {type(exc).__name__}: {exc}")
             return 1
@@ -256,7 +267,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     roll_c0, drag_c2 = _fit_coast(coast_samples)
     a_max_0, specific_power = _fit_traction(throttle_samples, roll_c0, drag_c2)
-    brake_authority = _fit_brake(brake_samples, roll_c0, drag_c2)
+    try:
+        brake_authority = _fit_brake(brake_samples, roll_c0, drag_c2)
+    except ValueError as exc:
+        print(f"{RED}calibration rejected:{RESET} {exc}")
+        return 1
 
     model = LongitudinalModel(
         a_max_0=round(a_max_0, 4),
@@ -266,7 +281,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         brake_authority=round(brake_authority, 4),
     )
 
-    # --- validation on the held-out intermediate throttle levels ------------ #
+    # validation on the held-out intermediate throttle levels
     default = LongitudinalModel.from_config(manager.config.control.mapper)
 
     def rms(candidate: LongitudinalModel, samples: Sequence[Sample]) -> float:
@@ -296,6 +311,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         print(f"  {YELLOW}no improvement -- the defaults already matched this "
               f"vehicle, or the sweep did not cover its operating range{RESET}")
+        print(f"  {RED}calibration rejected; no file was written{RESET}")
+        return 1
 
     path = model.save(
         Path(args.out),

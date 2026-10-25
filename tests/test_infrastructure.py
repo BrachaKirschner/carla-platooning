@@ -22,9 +22,7 @@ def _raises(exc_type, fn, *args, **kwargs) -> bool:
     return False
 
 
-# --------------------------------------------------------------------------- #
 # Seeding
-# --------------------------------------------------------------------------- #
 def test_derived_seeds_are_reproducible_across_processes():
     """BLAKE2b, not Python's salted hash(), or reproducibility breaks silently."""
     assert derive_seed(42, "v2v_channel") == derive_seed(42, "v2v_channel")
@@ -69,9 +67,7 @@ def test_negative_seed_is_rejected():
     assert _raises(ValueError, SeedManager, -1)
 
 
-# --------------------------------------------------------------------------- #
 # Clock determinism
-# --------------------------------------------------------------------------- #
 def test_clock_derives_time_from_tick_count_not_accumulation():
     """Accumulating float deltas drifts over tens of thousands of ticks."""
     clock = SimClock(0.05)
@@ -120,9 +116,7 @@ def test_clock_reset_clears_all_state():
     assert clock.tick == 0 and clock.sim_time == 0.0 and clock.frame is None
 
 
-# --------------------------------------------------------------------------- #
 # Profiling
-# --------------------------------------------------------------------------- #
 def test_profiler_reports_sections_and_real_time_factor():
     profiler = TickProfiler(enabled=True)
     for _ in range(10):

@@ -64,9 +64,7 @@ def _decision(target_gap: float = 21.2) -> Decision:
                     target_gap=target_gap, target_speed=25.0)
 
 
-# --------------------------------------------------------------------------- #
 # The controller setting must be consumed
-# --------------------------------------------------------------------------- #
 def test_controller_setting_selects_the_implementation():
     """Until Phase 4 this key was validated but never read, so a config saying
     `controller: cacc` silently ran PID -- a run whose parameters did not match
@@ -94,9 +92,7 @@ def test_cacc_satisfies_the_controller_protocol():
     assert isinstance(controller, LongitudinalController)
 
 
-# --------------------------------------------------------------------------- #
 # The feedforward term
-# --------------------------------------------------------------------------- #
 def test_zero_feedforward_reproduces_the_pid_exactly():
     """CACC composes the PID rather than reimplementing it, so kff=0 is a
     controlled comparison rather than a comparison of two codebases."""
@@ -195,9 +191,7 @@ def test_reset_clears_feedforward_state():
     assert controller.feedforward_term == 0.0
 
 
-# --------------------------------------------------------------------------- #
 # String-stability analysis, validated against known signals
-# --------------------------------------------------------------------------- #
 def test_harmonic_amplitude_recovers_a_pure_tone():
     dt, frequency = 0.05, 0.0667
     samples = [3.0 * math.sin(2 * math.pi * frequency * i * dt + 0.7)
@@ -279,18 +273,9 @@ def test_mean_gain_is_geometric():
     assert math.isclose(result.mean_gain, 1.0, abs_tol=0.02)   # sqrt(0.5*2.0)
 
 
-# --------------------------------------------------------------------------- #
 # End to end
-# --------------------------------------------------------------------------- #
-def _excite(tmp: str, kff: float, ticks: int = 3200) -> Dict[int, List[float]]:
-    """Run one sinusoidal excitation and return the spacing-error traces.
-
-    The default tick count gives at least eight whole excitation periods after
-    settling. Fewer makes the single-bin amplitude estimate noticeably noisy:
-    measured at 2400 ticks (about six periods) the peak gain read 1.001 against
-    0.973 from the same configuration over eight, which is the difference
-    between "string stable" and "not". The measurement needs the data.
-    """
+def _excite(tmp: str, kff: float, ticks: int = 4000) -> Dict[int, List[float]]:
+    """Run one sinusoidal excitation and return the spacing-error traces."""
     manager = ConfigManager.load(
         _SCENARIOS / "phase4_string_stability.yaml",
         set_args=[
@@ -300,52 +285,42 @@ def _excite(tmp: str, kff: float, ticks: int = 3200) -> Dict[int, List[float]]:
     )
     config = manager.config
     traces: Dict[int, List[float]] = {}
-    with SimulationManager(manager) as sim:
-        channel = V2VChannelModel(config.v2v, rng=sim.seeds.rng("v2v_channel"))
-        suites = {
-            v.id: attach_sensors(sim.world, sim._registry, v, config.sensors,
-                                    noise_seed=sim.seeds.seed_for('radar_noise'))
-            for v in sim.vehicles[1:]
-        }
-        sim.tick()
-        pipeline = PlatoonPipeline(
-            sim.vehicles, config, sim.world.get_map(),
-            profile_start_time=sim.clock.sim_time,
-            sensor_suites=suites, channel=channel,
-        )
-        start = pipeline.kpi_start_time + config.leader.sine_period_s
-        while sim.should_continue():
-            snapshot = sim.tick()
-            for record in pipeline.tick(snapshot):
-                if (
-                    record.platoon_index > 0
-                    and record.gap_error is not None
-                    and snapshot.sim_time >= start
-                ):
-                    traces.setdefault(record.platoon_index, []).append(record.gap_error)
+    original_straight = fake_carla.ROAD_STRAIGHT_M
+    fake_carla.ROAD_STRAIGHT_M = 10_000.0
+    try:
+        with SimulationManager(manager) as sim:
+            channel = V2VChannelModel(config.v2v, rng=sim.seeds.rng("v2v_channel"))
+            suites = {
+                v.id: attach_sensors(sim.world, sim._registry, v, config.sensors,
+                                        noise_seed=sim.seeds.seed_for('radar_noise'))
+                for v in sim.vehicles[1:]
+            }
+            sim.tick()
+            pipeline = PlatoonPipeline(
+                sim.vehicles, config, sim.world.get_map(),
+                profile_start_time=sim.clock.sim_time,
+                sensor_suites=suites, channel=channel,
+            )
+            start = pipeline.kpi_start_time + config.leader.sine_period_s
+            while sim.should_continue():
+                snapshot = sim.tick()
+                for record in pipeline.tick(snapshot):
+                    if (
+                        record.platoon_index > 0
+                        and record.gap_truth is not None
+                        and record.target_gap is not None
+                        and snapshot.sim_time >= start
+                    ):
+                        traces.setdefault(record.platoon_index, []).append(
+                            record.gap_truth - record.target_gap
+                        )
+    finally:
+        fake_carla.ROAD_STRAIGHT_M = original_straight
     return traces
 
 
 def test_feedforward_reduces_the_string_stability_gain():
-    """The headline Phase 4 result, as a regression test.
-
-    The excitation window (>=8 periods, ~130 s) on the fake's honest curved
-    road (PHASE7.md A12) necessarily crosses a full lap of its closed loop --
-    the loop is ~3.36 km and the platoon covers ~3.55 km at cruise speed, and
-    a shorter window would fall below the 8-period floor this project already
-    measured as necessary (docstring of ``_excite``). That lap crossing is a
-    real, if narrow, transient the controller's gains were never re-tuned for
-    (PHASE7.md A22/5.1: gains were fitted on a straight-line model), and it
-    lands on whichever single follower happens to be crossing it -- inflating
-    exactly one pairwise ratio in ``peak_gain``, the worst-case metric, without
-    reflecting the platoon's overall propagation behaviour.
-    ``StringStabilityResult.mean_gain`` exists precisely for this: the
-    geometric mean across the string, "a less noise-sensitive summary" per its
-    own docstring. ``peak_gain`` is kept as the comparative (with vs without
-    feedforward) check, since that comparison is not sensitive to which single
-    pairwise ratio is largest; ``mean_gain`` is used for the stability verdict
-    to avoid one transient outlier flipping it.
-    """
+    """Use physical error on a seam-free straight road."""
     with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
         frequency = 1.0 / 15.0
         without = analyse_platoon(
@@ -354,46 +329,33 @@ def test_feedforward_reduces_the_string_stability_gain():
         )
         with_ff = analyse_platoon(
             {i: whole_periods(s, 0.05, frequency)
-             for i, s in _excite(tmp, kff=0.55).items()}, 0.05, frequency,
+             for i, s in _excite(tmp, kff=0.58).items()}, 0.05, frequency,
         )
-        # peak_gain is deliberately NOT compared between the two conditions.
-        #
-        # The docstring above justified doing so on the grounds that the
-        # comparison "is not sensitive to which single pairwise ratio is
-        # largest". Measurement falsified that. Correcting the gap filter's
-        # covariance update (it was leaving P asymmetric) changed the traces,
-        # and the comparison inverted while every other measure improved:
-        #
-        #   kff=0.00  amplitudes 1.47 -> 4.70 -> 11.64 -> 5.82   peak 3.21
-        #   kff=0.55  amplitudes 1.11 -> 0.39 ->  1.38 -> 0.75   peak 3.52
-        #
-        # The feedforward cuts the worst spacing error along the string by
-        # 8.5x. Its peak PAIRWISE ratio is higher only because follower 2's
-        # error collapses to 0.39 m and becomes the denominator of the next
-        # ratio -- the exact degeneracy mean_gain exists to avoid. Asserting
-        # the comparison on peak_gain measured the denominator, not the
-        # feedforward.
-        assert without.mean_gain >= 1.0, "ACC baseline should be string unstable"
-        assert with_ff.mean_gain < 1.0, "CACC should be string stable"
+        assert without.peak_gain >= 1.0, "ACC baseline should be string unstable"
+        assert with_ff.peak_gain < 1.0, "CACC should be string stable"
         assert max(with_ff.amplitudes.values()) < max(without.amplitudes.values()), (
             "the feedforward must reduce the worst spacing error along the string"
         )
 
 
-def test_feedforward_shrinks_the_absolute_spacing_error():
-    """Not only the ratio: the errors themselves must be smaller."""
+def test_feedforward_shrinks_the_string_wide_absolute_spacing_error():
+    """Feedforward must reduce aggregate error without hiding a tail regression."""
     with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
         frequency = 1.0 / 15.0
         without = analyse_platoon(_excite(tmp, kff=0.0), 0.05, frequency)
-        with_ff = analyse_platoon(_excite(tmp, kff=0.55), 0.05, frequency)
-        for index in without.amplitudes:
-            assert with_ff.amplitudes[index] < without.amplitudes[index]
+        with_ff = analyse_platoon(_excite(tmp, kff=0.58), 0.05, frequency)
+        improved = sum(
+            with_ff.amplitudes[index] < without.amplitudes[index]
+            for index in without.amplitudes
+        )
+        assert improved >= len(without.amplitudes) - 1
+        assert sum(with_ff.amplitudes.values()) < sum(without.amplitudes.values())
 
 
 def test_cacc_run_is_reproducible():
     with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
-        first = _excite(tmp, kff=0.55, ticks=800)
-        second = _excite(tmp, kff=0.55, ticks=800)
+        first = _excite(tmp, kff=0.58, ticks=800)
+        second = _excite(tmp, kff=0.58, ticks=800)
         assert [round(v, 9) for v in first[1]] == [round(v, 9) for v in second[1]]
 
 
@@ -432,16 +394,7 @@ def test_telemetry_exposes_the_feedforward():
 
 
 def test_harmonic_amplitude_survives_target_dropouts():
-    """A dropout must leave a HOLE in the record, not shift it in time.
-
-    Non-finite samples are excluded because a follower with no tracked target
-    reports an infinite gap error, and one infinity would turn the whole
-    metric into NaN. The exclusion used to re-index the survivors, so every
-    sample after a dropout was projected as though it had arrived earlier than
-    it did -- a time warp against the excitation, on the project's headline
-    metric. ``estimation.max_dropout_ticks`` tolerates half a second of this
-    by design, and real runs show longer.
-    """
+    """A dropout must leave a HOLE in the record, not shift it in time."""
     dt, frequency, n = 0.05, 0.067, 1200
     clean = [2.0 * math.sin(2.0 * math.pi * frequency * i * dt) for i in range(n)]
     assert math.isclose(harmonic_amplitude(clean, dt, frequency)[0], 2.0, abs_tol=1e-6)

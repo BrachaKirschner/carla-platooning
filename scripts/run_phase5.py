@@ -1,21 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 5: tactical behaviour FSM and the scenario suite.
-
-Reports what the previous phases could not:
-
-**Mode behaviour.** Which states the platoon occupied, for how long, and how
-many transitions occurred. Mode *churn* is as much a failure as a missed
-transition — a planner that oscillates between states commands a setpoint that
-moves faster than the vehicle can follow.
-
-**Scenario outcomes.** Detection latency for a cut-in, reaction time for an
-emergency brake, and the minimum gap and TTC reached in each.
-
-Usage:
-    python scripts/run_phase5.py --offline
-    python scripts/run_phase5.py --offline --config configs/scenarios/phase5_cutin.yaml
-    python scripts/run_phase5.py --offline --config configs/scenarios/phase5_emergency_brake.yaml
-"""
+"""Phase 5: tactical behaviour FSM and the scenario suite."""
 
 from __future__ import annotations
 
@@ -135,7 +119,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 suites = {
                     v.id: attach_sensors(sim.world, sim._registry, v, config.sensors,
                                     noise_seed=sim.seeds.seed_for('radar_noise'))
-                    for v in sim.vehicles[1:]
+                    for v in sim.vehicles
                 }
                 sim.tick()
 
@@ -244,7 +228,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"\n{RED}run failed:{RESET} {type(exc).__name__}: {exc}")
             return 1
 
-    # -- modes ---------------------------------------------------------------- #
+    # modes
     print(f"{DIM}{'-' * 78}{RESET}")
     print(f"{BOLD}behaviour modes{RESET}  {DIM}share of ticks per follower{RESET}\n")
     for index in sorted(mode_ticks):
@@ -258,7 +242,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"  follower {index}: {shares}   "
               f"{DIM}({transitions.get(index, 0)} transitions){RESET}")
 
-    # -- safety ---------------------------------------------------------------- #
+    # safety
     print(f"\n{DIM}{'-' * 78}{RESET}")
     print(f"{BOLD}safety{RESET}\n")
     print(f"{DIM}  {'idx':>3s} {'min gap':>9s} {'min TTC':>9s} {'|err| peak':>11s} "
@@ -279,7 +263,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"\n{YELLOW}  braking reaction {reaction_time * 1000:.0f} ms "
               f"after the leader's event{RESET}")
 
-    # -- criteria -------------------------------------------------------------- #
+    # criteria
     print(f"\n{DIM}{'-' * 78}{RESET}")
     print(f"{BOLD}Phase 5 exit criteria{RESET}\n")
     criteria = Criteria()
@@ -320,14 +304,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             "cut-in detected within 750 ms of lane entry",
             detection_time is not None and merge_time is not None
             and (detection_time - merge_time) <= 0.75,
-            "never detected" if detection_time is None
+            "lane entry did not occur" if merge_time is None
+            else "never detected" if detection_time is None
             else f"{detection_time - merge_time:.2f} s",
         )
 
     if config.leader.profile == "brake":
         criteria.check(
             "braking reaction within 300 ms",
-            reaction_time is not None and reaction_time <= 0.3,
+            reaction_time is not None and reaction_time <= 0.3 + 1e-9,
             "no reaction" if reaction_time is None
             else f"{reaction_time * 1000:.0f} ms",
         )

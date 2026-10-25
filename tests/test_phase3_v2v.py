@@ -54,9 +54,7 @@ def _channel(**overrides) -> V2VChannelModel:
     return V2VChannelModel(config, rng=np.random.default_rng(7))
 
 
-# --------------------------------------------------------------------------- #
 # Channel: latency, loss, ordering
-# --------------------------------------------------------------------------- #
 def test_message_is_not_delivered_before_its_latency_elapses():
     """A message that arrives instantly would model a perfect link and hide
     the entire reason the fusion layer extrapolates."""
@@ -162,9 +160,7 @@ def test_channel_is_reproducible_from_its_seed():
     assert losses() == losses()
 
 
-# --------------------------------------------------------------------------- #
 # Link status classification
-# --------------------------------------------------------------------------- #
 def test_status_progresses_nominal_to_degraded_to_lost():
     channel = _channel(staleness_threshold_s=0.2, timeout_s=0.5)
     assert channel.status(2, now=0.0).quality is CommQuality.LOST  # never heard
@@ -185,9 +181,7 @@ def test_status_reports_delivery_counts():
     assert status.messages_received == 5
 
 
-# --------------------------------------------------------------------------- #
 # Transmitter and topology
-# --------------------------------------------------------------------------- #
 def test_transmitter_respects_the_configured_rate():
     transmitter = V2VTransmitter(1, 1, V2VConfig(send_rate_hz=10.0))
     ego = EgoState(t=0.0, position=(0, 0, 0), heading=0.0, speed=22.0)
@@ -233,9 +227,7 @@ def test_unknown_topology_is_rejected():
     assert _raises(ValueError, build_topology, [1, 2], "mesh")
 
 
-# --------------------------------------------------------------------------- #
 # Degraded-mode planner
-# --------------------------------------------------------------------------- #
 def _ego(t: float, speed: float = 22.0) -> EgoState:
     return EgoState(t=t, position=(0, 0, 0), heading=0.0, speed=speed)
 
@@ -320,9 +312,7 @@ def test_gap_setpoint_rate_is_bounded_and_speed_aware():
         assert worst <= 1.0 + 1e-6, f"speed {speed}: gap rate {worst} m/s"
 
 
-# --------------------------------------------------------------------------- #
 # Configuration
-# --------------------------------------------------------------------------- #
 def test_fused_estimator_requires_v2v_enabled():
     assert _raises(
         ConfigValidationError, ConfigManager.load, DEFAULT_CONFIG,
@@ -345,9 +335,7 @@ def test_recovery_dwell_must_not_be_shorter_than_degradation_dwell():
     assert _raises(ConfigValidationError, config.validate)
 
 
-# --------------------------------------------------------------------------- #
 # End to end
-# --------------------------------------------------------------------------- #
 def _run(tmp: str, config: str = "phase3_steady_cruise.yaml", ticks: int = 700,
          outage=None, **over):
     set_args = [
@@ -421,26 +409,10 @@ def test_outage_triggers_degraded_mode_and_recovery():
         assert sum(f.planner.transitions for f in pipeline.followers) >= 2
         for stats in summary["per_follower"].values():
             assert stats["min_gap_m"] > 0.0
-            # p99, matching the convention adopted in Phase 5 (PHASE5 §4) and
-            # used by every run script. This test kept a peak-based threshold
-            # that predated that decision, so it was measuring a different
-            # quantity from the criteria it was meant to mirror.
-            #
-            # The residual is real and is recorded as an open defect: recovery
-            # from a V2V outage on a curved road is not smooth (p99 2.50,
-            # peak 10.95 m/s^3). It is a COMFORT failure, not a safety one --
-            # the minimum gap is 21.26 m and no collision occurs.
-            #
-            # RE-BASELINED, and the numbers got worse: p99 2.38 -> 2.50 and
-            # peak 6.32 -> 10.95. Nothing about the followers changed. This
-            # scenario's leader runs a "constant" profile, which used to mean
-            # it was handed to the Traffic Manager, and the old figures were
-            # measured against a leader whose speed the TM was setting rather
-            # than the scenario. The leader now executes its own profile
-            # through the curve, and the followers are being asked to track a
-            # real input for the first time. The comfort defect did not grow;
-            # it was previously flattered by a leader that was not doing what
-            # the experiment said it was doing.
+            # p99, matching the convention adopted in Phase 5 (PHASE5 §4) and used by
+            # every run script. This test kept a peak-based threshold that predated that
+            # decision, so it was measuring a different quantity from the criteria it
+            # was meant to mirror.
             assert stats["p99_comfort_jerk_ms3"] <= 2.6, (
                 f"p99 comfort jerk {stats['p99_comfort_jerk_ms3']:.2f} m/s^3"
             )

@@ -1,61 +1,5 @@
 #!/usr/bin/env python3
-"""One long, narrated diagnostic run against a REAL, running CARLA server.
-
-This is the live-engine counterpart to ``tests/test_carla_everything.py``,
-which exercises the same production code against the in-memory fake so the
-suite runs without a simulator. This script exercises it against the actual
-thing: a real connection, a real map, real blueprints, real physics, real
-sensors, and every scenario configuration the project ships -- so you can
-point it at your own CARLA installation and get one pasteable report of what
-does and doesn't work there.
-
-Prerequisites
--------------
-1. Start CARLA first: ``CarlaUE4.exe`` (Windows) or ``./CarlaUE4.sh`` (Linux).
-2. The ``carla`` Python client must be importable (``pip install carla==<ver>``
-   matching your server build, or add the packaged egg to PYTHONPATH).
-
-Usage
------
-    python scripts/carla_full_diagnostic.py
-    python scripts/carla_full_diagnostic.py --host 192.168.1.20 --port 3000
-    python scripts/carla_full_diagnostic.py --ticks 1500        # longer per-scenario budget
-    python scripts/carla_full_diagnostic.py --full              # each scenario's own full duration (slow)
-    python scripts/carla_full_diagnostic.py --scenario phase5_cutin --scenario phase1_sine
-    python scripts/carla_full_diagnostic.py --list-scenarios
-    python scripts/carla_full_diagnostic.py --render             # keep rendering on so you can watch
-    python scripts/carla_full_diagnostic.py --offline            # sanity-check THIS SCRIPT against the
-                                                                   # fake, no server needed (for debugging
-                                                                   # the diagnostic itself)
-
-What it does, in order
------------------------
-    1.  Connect and describe the server (version, maps, blueprint counts)
-    2.  World settings, weather presets, and the determinism guarantee
-    3.  Blueprint resolution and platoon spawning on YOUR map
-    4.  Actor registry and guaranteed teardown
-    5.  Sensors: radar, lidar, GNSS, IMU, and a REAL provoked collision
-    6.  Vehicle actuation, autopilot (Traffic Manager), and physics
-    7.  V2V communications: channel, transmitter, topology
-    8.  Cut-in scenario: a foreign vehicle really merges into the gap
-    9.  A complete SimulationManager run: artefacts, crash handling,
-        reproducibility -- on real physics
-    10. Every scenario configuration under configs/scenarios/, run end to end
-        through the full perception/control/comms pipeline
-    11. Final cleanup verification: confirms nothing was left behind on your
-        server
-
-Every section cleans up after itself (registered actors are destroyed, world
-settings restored) even when a check fails, so the script is safe to run
-against a server you intend to keep using afterwards. Section 11 double-checks
-this at the end and tells you if anything survived.
-
-Runtime is dominated by section 10 (the full scenario sweep) and depends on
-your hardware: real ``world.tick()`` calls take real wall-clock time, unlike
-the fake. The default per-scenario budget (``--ticks``, 500 by default) keeps
-that bounded; pass ``--full`` to run each scenario's own documented duration
-instead (this can take from several minutes to well over an hour combined).
-"""
+"""Run the complete diagnostic suite against a CARLA server."""
 
 from __future__ import annotations
 
@@ -114,9 +58,7 @@ GREEN, RED, YELLOW, BOLD, DIM, RESET = (
 )
 
 
-# --------------------------------------------------------------------------- #
 # Narrated report
-# --------------------------------------------------------------------------- #
 class Report:
     """Prints and remembers a PASS/FAIL/SKIP line for every check, in order."""
 
@@ -134,13 +76,7 @@ class Report:
         return ok
 
     def skip(self, name: str, reason: str) -> None:
-        """Record a check that could not be evaluated in THIS environment.
-
-        Never counted against the pass rate: whether an alternate map is
-        installed, or whether a real physics engine happened to generate a
-        collision callback within the tick budget, is a property of the
-        environment, not of the code under test.
-        """
+        """Record an environment-dependent check that could not run."""
         self._skips.append((name, reason))
         print(f"  [{YELLOW}SKIP{RESET}] {name}  {DIM}{reason}{RESET}")
 
@@ -185,9 +121,7 @@ def _offline_context():
     return using_carla_module(fake_carla)
 
 
-# --------------------------------------------------------------------------- #
 # 1. Connect and describe the server
-# --------------------------------------------------------------------------- #
 def _section_server_info(report: Report, connection: CarlaConnection, world) -> None:
     report.section("1. Connect and describe the server")
 
@@ -223,9 +157,7 @@ def _section_server_info(report: Report, connection: CarlaConnection, world) -> 
     report.check("get_traffic_manager() is idempotent for a given port", tm_a is tm_b)
 
 
-# --------------------------------------------------------------------------- #
 # 2. World settings, weather, determinism
-# --------------------------------------------------------------------------- #
 def _section_world_settings(report: Report, world, args: argparse.Namespace) -> None:
     report.section("2. World settings, weather presets, and the determinism guarantee")
 
@@ -280,29 +212,9 @@ def _section_world_settings(report: Report, world, args: argparse.Namespace) -> 
                  _raises(WorldSetupError, world2_manager.tick))
 
 
-# --------------------------------------------------------------------------- #
 # 3. Blueprint resolution and spawning
-# --------------------------------------------------------------------------- #
 class _SyncSection:
-    """One self-contained synchronous-mode episode: apply, warm up, work, restore.
-
-    Giving each spawn/destroy episode its OWN WorldManager -- and therefore its
-    own SimClock -- is required, not cosmetic. SimClock enforces strict frame
-    continuity across every tick it is shown, and a batch actor destruction
-    (``ActorRegistry.destroy_all()``) consumes a server frame it does not know
-    about -- this is exactly why ``SimulationManager.teardown()`` calls
-    ``tick_raw()`` (a raw, unchecked tick) exactly ONCE, immediately before
-    restoring settings, and never ticks that SimClock again afterward.
-
-    This diagnostic spawns and destroys several independent groups of actors
-    per section. Resuming checked ``tick()`` calls on the same WorldManager
-    after a destroy-then-``tick_raw()`` cycle mid-run reported a false "frame
-    discontinuity" here during development, because the clock's bookkeeping
-    and the world's real frame counter had diverged by exactly the number of
-    frames the batch destroy silently consumed. Giving every group a fresh
-    episode sidesteps that: each SimClock only ever sees the production-
-    sanctioned sequence once (warm-up, N checked ticks, one final raw tick).
-    """
+    """One self-contained synchronous-mode episode: apply, warm up, work, restore."""
 
     def __init__(self, world, args: argparse.Namespace, traffic_manager=None, seed: Optional[int] = None) -> None:
         self._manager = WorldManager(
@@ -324,7 +236,7 @@ def _section_spawning(report: Report, world, connection: CarlaConnection, args: 
     client = connection.client
     tm = connection.get_traffic_manager()
 
-    # -- a full platoon, on the real map's real lane topology ---------------- #
+    # a full platoon, on the real map's real lane topology
     with _SyncSection(world, args, traffic_manager=tm, seed=7) as manager:
         registry = ActorRegistry(client)
         try:
@@ -366,7 +278,7 @@ def _section_spawning(report: Report, world, connection: CarlaConnection, args: 
             registry.destroy_all()
             manager.tick_raw()
 
-    # -- blueprint fallback: a genuinely unavailable id on THIS build -------- #
+    # blueprint fallback: a genuinely unavailable id on THIS build
     with _SyncSection(world, args, traffic_manager=tm, seed=7) as manager:
         registry_fb = ActorRegistry(client)
         try:
@@ -392,7 +304,7 @@ def _section_spawning(report: Report, world, connection: CarlaConnection, args: 
             registry_fb.destroy_all()
             manager.tick_raw()
 
-    # -- blueprint missing everywhere ---------------------------------------- #
+    # blueprint missing everywhere
     with _SyncSection(world, args, traffic_manager=tm, seed=7) as manager:
         registry_missing = ActorRegistry(client)
         factory_missing = VehicleFactory(
@@ -407,7 +319,7 @@ def _section_spawning(report: Report, world, connection: CarlaConnection, args: 
         registry_missing.destroy_all()
         manager.tick_raw()
 
-    # -- occupied spawn point: a real actor pre-placed at the target point --- #
+    # occupied spawn point: a real actor pre-placed at the target point
     with _SyncSection(world, args, traffic_manager=tm, seed=7) as manager:
         registry_occ = ActorRegistry(client)
         try:
@@ -451,7 +363,7 @@ def _section_spawning(report: Report, world, connection: CarlaConnection, args: 
             registry_occ.destroy_all()
             manager.tick_raw()
 
-    # -- the snapshot-publish-delay fidelity check, for real ----------------- #
+    # the snapshot-publish-delay fidelity check, for real
     with _SyncSection(world, args, traffic_manager=tm, seed=7) as manager:
         registry_snap = ActorRegistry(client)
         try:
@@ -479,7 +391,7 @@ def _section_spawning(report: Report, world, connection: CarlaConnection, args: 
             registry_snap.destroy_all()
             manager.tick_raw()
 
-    # -- auto spawn-point selection on YOUR map's real topology --------------- #
+    # auto spawn-point selection on YOUR map's real topology
     with _SyncSection(world, args, traffic_manager=tm, seed=7) as manager:
         registry_auto = ActorRegistry(client)
         try:
@@ -501,9 +413,7 @@ def _section_spawning(report: Report, world, connection: CarlaConnection, args: 
             manager.tick_raw()
 
 
-# --------------------------------------------------------------------------- #
 # 4. Actor registry
-# --------------------------------------------------------------------------- #
 def _section_registry(report: Report, world, connection: CarlaConnection, args: argparse.Namespace) -> None:
     report.section("4. Actor registry and guaranteed teardown")
     client = connection.client
@@ -536,9 +446,7 @@ def _section_registry(report: Report, world, connection: CarlaConnection, args: 
                      registry.destroy_all() == 0)
 
 
-# --------------------------------------------------------------------------- #
 # 5. Sensors
-# --------------------------------------------------------------------------- #
 def _section_sensors(report: Report, world, connection: CarlaConnection, args: argparse.Namespace) -> None:
     report.section("5. Sensors: radar, lidar, GNSS, IMU, collision")
     client = connection.client
@@ -602,15 +510,7 @@ def _section_sensors(report: Report, world, connection: CarlaConnection, args: a
 
 
 def _provoke_real_collision(report: Report, world, connection: CarlaConnection, args: argparse.Namespace) -> None:
-    """Ram two real vehicles together and confirm collided() reports it.
-
-    Regression check, on real physics, for a bug this project's test suite
-    found: ``SensorSuite.collided()`` used to reference a nonexistent
-    attribute and raised ``AttributeError`` the instant it was called. The
-    offline suite (``tests/test_carla_everything.py``) proves the fix
-    deterministically by injecting a synthetic impact; this exercises the
-    same fixed code on a genuine physics-engine collision instead.
-    """
+    """Ram two real vehicles together and confirm collided() reports it."""
     with _SyncSection(world, args, traffic_manager=connection.get_traffic_manager(), seed=7) as manager:
         registry = ActorRegistry(connection.client)
         try:
@@ -693,9 +593,7 @@ def _provoke_real_collision(report: Report, world, connection: CarlaConnection, 
             manager.tick_raw()
 
 
-# --------------------------------------------------------------------------- #
 # 6. Vehicle actuation, autopilot, physics
-# --------------------------------------------------------------------------- #
 def _section_actuation(report: Report, world, connection: CarlaConnection, args: argparse.Namespace) -> None:
     report.section("6. Vehicle actuation, autopilot (Traffic Manager), and physics")
 
@@ -795,9 +693,7 @@ def _section_actuation(report: Report, world, connection: CarlaConnection, args:
             manager.tick_raw()
 
 
-# --------------------------------------------------------------------------- #
 # 7. V2V communications (pure Python; exercised with real vehicle ids)
-# --------------------------------------------------------------------------- #
 def _section_comms(report: Report, world, connection: CarlaConnection, args: argparse.Namespace) -> None:
     report.section("7. V2V communications: channel, transmitter, topology")
 
@@ -850,9 +746,7 @@ def _section_comms(report: Report, world, connection: CarlaConnection, args: arg
             manager.tick_raw()
 
 
-# --------------------------------------------------------------------------- #
 # 8. Cut-in scenario
-# --------------------------------------------------------------------------- #
 def _section_cutin(report: Report, world, connection: CarlaConnection, args: argparse.Namespace) -> None:
     report.section("8. Cut-in scenario: a foreign vehicle really takes the gap")
 
@@ -895,9 +789,7 @@ def _section_cutin(report: Report, world, connection: CarlaConnection, args: arg
             manager.tick_raw()
 
 
-# --------------------------------------------------------------------------- #
 # 9. Full SimulationManager lifecycle
-# --------------------------------------------------------------------------- #
 def _section_full_lifecycle(report: Report, args: argparse.Namespace) -> None:
     report.section("9. A complete run: setup, tick loop, artefacts, teardown -- on real physics")
 
@@ -1033,9 +925,7 @@ def _section_full_lifecycle(report: Report, args: argparse.Namespace) -> None:
                       False, f"{type(exc).__name__}: {exc}")
 
 
-# --------------------------------------------------------------------------- #
 # 10. Every scenario configuration
-# --------------------------------------------------------------------------- #
 def _base_overrides(args: argparse.Namespace, output_root: Path) -> List[str]:
     overrides = [
         f"carla.host={args.host}", f"carla.port={args.port}",
@@ -1060,7 +950,7 @@ def _run_scenario(path: Path, args: argparse.Namespace, output_root: Path) -> di
         suites = {
             v.id: attach_sensors(sim.world, sim._registry, v, cfg.sensors,
                                   noise_seed=sim.seeds.seed_for("radar_noise"))
-            for v in sim.vehicles[1:]
+            for v in sim.vehicles
         }
         sim.tick()
 
@@ -1133,15 +1023,11 @@ def _section_scenario_sweep(report: Report, args: argparse.Namespace) -> None:
             run_dir = summary.pop("_run_dir", None)
             events = summary.pop("_events", {})
             duration_s = summary.pop("_duration_s", 0.0)
-            # A scenario whose manoeuvre is scheduled after the run ends did
-            # not exercise its subject, and reporting PASS for it is worse than
-            # reporting nothing: at the 500-tick default, six of the seventeen
-            # never fired -- including BOTH headline safety scenarios, the
-            # emergency brake at t=25 s and the cut-in at t=28 s. The tell was
-            # visible in the results and missed: phase1_leader_step reported
-            # KPIs identical to phase1_steady_cruise, and phase5_cutin
-            # identical to phase6_ablation_base, because without their events
-            # they ARE those scenarios.
+            # A scenario whose manoeuvre is scheduled after the run ends did not
+            # exercise its subject, and reporting PASS for it is worse than reporting
+            # nothing: at the 500-tick default, six of the seventeen never fired --
+            # including BOTH headline safety scenarios, the emergency brake at t=25 s
+            # and the cut-in at t
             missed = sorted(
                 f"{name} at t={t:.0f}s"
                 for name, t in events.items()
@@ -1228,9 +1114,7 @@ def _section_scenario_sweep(report: Report, args: argparse.Namespace) -> None:
             report.check(name, False, f"unexpected {type(exc).__name__}: {exc}")
 
 
-# --------------------------------------------------------------------------- #
 # 11. Final cleanup verification
-# --------------------------------------------------------------------------- #
 def _section_final_cleanup(report: Report, connection: CarlaConnection) -> None:
     report.section("11. Final cleanup verification")
     try:
@@ -1251,9 +1135,7 @@ def _section_final_cleanup(report: Report, connection: CarlaConnection) -> None:
                       False, f"could not verify: {type(exc).__name__}: {exc}")
 
 
-# --------------------------------------------------------------------------- #
 # Orchestration
-# --------------------------------------------------------------------------- #
 def _carla_config(args: argparse.Namespace) -> CarlaConfig:
     kwargs = dict(host=args.host, port=args.port, timeout_s=args.timeout,
                   connect_retries=3, retry_backoff_s=2.0)

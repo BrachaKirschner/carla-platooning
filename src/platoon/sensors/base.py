@@ -1,25 +1,4 @@
-"""Base sensor wrapper: synchronous-mode data retrieval.
-
-CARLA sensors are asynchronous. ``sensor.listen(callback)`` fires from a
-background thread whenever the server produces data, which does not compose
-with a synchronous tick loop: by the time the client reads a sensor attribute,
-the data may be from the previous frame, or may not have arrived at all.
-
-The standard fix is a queue per sensor, drained after each ``world.tick()``.
-Two details decide whether it works:
-
-**Never block on the queue.** The common example code calls ``queue.get()``
-with a timeout, which is correct only when ``sensor_tick == 0`` and the sensor
-therefore produces exactly one frame per tick. With a slower ``sensor_tick``
-the sensor legitimately produces nothing on most ticks and a blocking get
-stalls the whole simulation for the timeout duration, every tick. This wrapper
-drains non-blocking and keeps the most recent frame.
-
-**Track staleness explicitly.** A measurement from three ticks ago is not the
-same as a fresh one. The wrapper reports the age of what it returns, so the
-estimator can weight or reject it rather than silently treating stale data as
-current -- which is exactly the failure that makes a fused estimate lag.
-"""
+"""Base sensor wrapper: synchronous-mode data retrieval."""
 
 from __future__ import annotations
 
@@ -52,7 +31,7 @@ class SensorBase(Generic[T]):
         self._listening = False
         self.start()
 
-    # -- lifecycle ---------------------------------------------------------- #
+    # lifecycle
     def start(self) -> None:
         if self._listening:
             return
@@ -81,7 +60,7 @@ class SensorBase(Generic[T]):
         except Exception as exc:  # pragma: no cover
             _log.debug("could not destroy sensor %s: %s", self._name, exc)
 
-    # -- data flow ---------------------------------------------------------- #
+    # data flow
     def _on_data(self, data: Any) -> None:
         """CARLA callback. Runs on a background thread, so it stays trivial."""
         try:
@@ -156,7 +135,7 @@ class SensorBase(Generic[T]):
         """Convert a CARLA payload into a domain measurement type."""
         raise NotImplementedError
 
-    # -- introspection ------------------------------------------------------ #
+    # introspection
     @property
     def name(self) -> str:
         return self._name

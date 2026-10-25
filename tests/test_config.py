@@ -31,9 +31,7 @@ def _write(text: str) -> Path:
     return Path(handle.name)
 
 
-# --------------------------------------------------------------------------- #
 # Defaults
-# --------------------------------------------------------------------------- #
 def test_schema_defaults_are_self_consistent():
     """The defaults must satisfy every validation rule they are subject to."""
     RootConfig().validate()
@@ -50,9 +48,7 @@ def test_shipped_default_config_loads_and_validates():
     assert len(manager.hash) == 8
 
 
-# --------------------------------------------------------------------------- #
 # Typo and type safety
-# --------------------------------------------------------------------------- #
 def test_unknown_key_is_rejected():
     """The most damaging experiment bug: a typo silently keeping the default."""
     path = _write("simulation:\n  fixed_delta_secondz: 0.05\n")
@@ -93,9 +89,7 @@ def test_missing_file_raises_config_error():
     assert _raises(ConfigError, ConfigManager.load, "/nonexistent/config.yaml")
 
 
-# --------------------------------------------------------------------------- #
 # Physical constraint validation
-# --------------------------------------------------------------------------- #
 def test_substep_budget_must_cover_the_timestep():
     """CARLA silently abandons deterministic substepping otherwise."""
     config = SimulationConfig(
@@ -155,9 +149,7 @@ def test_disabling_every_ranging_sensor_is_rejected():
     assert _raises(ConfigValidationError, ConfigManager.load, path)
 
 
-# --------------------------------------------------------------------------- #
 # Overrides and merging
-# --------------------------------------------------------------------------- #
 def test_dotted_cli_overrides_are_applied_and_typed():
     manager = ConfigManager.load(
         DEFAULT_CONFIG,
@@ -203,9 +195,7 @@ def test_derive_produces_an_independent_variant():
     assert variant.hash != base.hash                     # distinct run directory
 
 
-# --------------------------------------------------------------------------- #
 # Hashing and round-tripping
-# --------------------------------------------------------------------------- #
 def test_hash_is_stable_across_key_order():
     """Reordering a YAML file must not invent a new experiment."""
     a = _write("platoon:\n  size: 4\n  initial_gap_m: 25.0\n")
@@ -257,13 +247,7 @@ def test_followers_have_headroom_to_close_a_gap():
 
 
 def test_the_speed_margin_can_never_slow_the_platoon():
-    """The traffic-manager margin permits speed; it must never restrict it.
-
-    A positive percentage means "drive below the road limit". Sized once from a
-    fast section and carried onto a slow one it becomes an active brake:
-    measured live, a leader that spawned on a 90 km/h road was set to +11% and
-    then held near 53 km/h on a 60 km/h section against an 80 km/h command.
-    """
+    """The traffic-manager margin permits speed; it must never restrict it."""
     target = 80.0
     for limit in (30.0, 50.0, 60.0, 90.0, 120.0):
         percent = max(-60.0, min(0.0, 100.0 * (1.0 - target / limit)))

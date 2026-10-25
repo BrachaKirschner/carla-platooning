@@ -1,23 +1,4 @@
-"""Blueprint resolution and lane-aware platoon spawning.
-
-Two problems are solved here that a naive implementation gets wrong.
-
-**Blueprint portability.** CARLA's truck assets differ between builds and
-between the standard and "additional maps" packages. A hard-coded
-``vehicle.carlamotors.firetruck`` works on the author's machine and fails on
-the marker's. The factory therefore resolves an ordered fallback list and
-records what it actually used in the run metadata.
-
-**Lane-following spawn geometry.** Placing followers by subtracting a fixed
-offset from the leader's position puts them off the road on any curve. The
-factory instead walks *backwards along the lane* using the OpenDRIVE topology,
-in small steps, preferring the branch that stays on the same road and lane so
-a junction cannot silently divert the platoon into a slip road.
-
-The initial gap is then **measured and corrected** after spawning rather than
-assumed: bounding-box extents are only knowable once an actor exists, so the
-factory re-places each follower using its true extent and verifies the result.
-"""
+"""Vehicle blueprint selection and lane-aware platoon spawning."""
 
 from __future__ import annotations
 
@@ -53,31 +34,19 @@ _LANE_WALK_STEP = 2.0
 #: times every candidate on the map.
 _FORWARD_WALK_STEP = 10.0
 
-#: Hard ceiling on the number of steps in one forward walk. The requirement
-#: scales with the run's duration -- an 80 s scenario at 22 m/s asks for 2 km --
-#: so a fixed step size makes the cost of the check grow without bound. Beyond
-#: this the step is stretched instead, keeping the walk O(1) in RPCs. Coarser
-#: steps can only make the check more optimistic about short gaps in the lane,
-#: which is the right way to be wrong for a viability probe.
+#: Hard ceiling on the number of steps in one forward walk. The requirement scales with
+#: the run's duration -- an 80 s scenario at 22 m/s asks for 2 km -- so a fixed step
+#: size makes the cost of the check grow without bound.
 _FORWARD_WALK_MAX_STEPS = 150
 
 #: Arc length of the lane-segment buckets used to recognise that a forward
 #: route has closed into a loop, metres.
 _LOOP_BUCKET_M = 25.0
 
-#: How far the walk must have travelled since a lane segment was first seen
-#: before returning to it counts as a genuine loop, metres.
-#:
-#: Without this, loop detection fired on the FIRST step and the forward check
-#: became a no-op that passed every spawn point on the map. The bucket is
-#: coarse (``_LOOP_BUCKET_M``) and the step is short, so the second waypoint of
-#: the walk normally lands in the bucket the first one is already in, and the
-#: route was declared a closed loop after 2 m. Measured on Town04/0.9.16: all
-#: 46 candidates reported "loop after 2 m" and were credited with the full
-#: requirement, so the check that exists to reject a stretch that runs out
-#: rejected nothing, and a 30 km/h slip road was selected for an 80 km/h
-#: platoon run. Must exceed ``_LOOP_BUCKET_M`` by enough that ordinary forward
-#: progress can never alias.
+#: How far the walk must have travelled since a lane segment was first seen before
+#: returning to it counts as a genuine loop, metres. Without this, loop detection fired
+#: on the FIRST step and the forward check became a no-op that passed every spawn point
+#: on the map.
 _LOOP_MIN_TRAVEL_M = 100.0
 
 #: OpenDRIVE signal type for a posted speed limit (German StVO 274, which is
@@ -85,12 +54,7 @@ _LOOP_MIN_TRAVEL_M = 100.0
 #: tell a motorway from a slip road before anything is spawned.
 _SPEED_LIMIT_SIGN_TYPE = "274"
 
-#: How far ahead a candidate spawn point is searched for a posted limit,
-#: metres. A FIXED distance, deliberately: this query runs once per candidate,
-#: and tying it to the run's forward requirement made the cost of choosing a
-#: spawn point scale with the scenario's duration -- an 80 s run asked for
-#: 2.3 km of topology walk per candidate and the scan stopped looking like it
-#: was progressing at all.
+#: How far ahead a candidate spawn point is searched for a posted limit, metres.
 _POSTED_LIMIT_LOOKAHEAD_M = 200.0
 
 #: Speed-limit suitability ranks, ordered so that plain tuple comparison
@@ -113,21 +77,11 @@ _MIN_WALK_PROGRESS = 0.25
 #: single short step is normal at a road boundary; a run of them is not.
 _MAX_STALLED_STEPS = 3
 
-#: Total heading change tolerated across the whole platoon, radians (~20 deg).
-#:
-#: Spacing is defined bumper-to-bumper along the follower's heading, so on a
-#: bend the projected chord is shorter than the arc the vehicles were placed
-#: along, and the achieved gap is smaller than the configured one. Measured on
-#: Town04 spawn point 0, whose lane turns ~130 degrees through a junction
-#: within the platoon's length: follower_1 was placed 28.47 m along the lane
-#: and measured a 3.46 m gap, while follower_2 -- on the straight section --
-#: measured exactly 20.00 m.
-#:
-#: A highway platoon is a straight-road construct. Rather than complicate the
-#: spacing definition, the factory refuses to spawn across a bend this sharp
-#: and says which spawn point to use instead.
+#: Total heading change tolerated across the whole platoon, radians (~20 deg). Spacing
+#: is defined bumper-to-bumper along the follower's heading, so on a bend the projected
+#: chord is shorter than the arc the vehicles were placed along, and the achieved gap is
+#: smaller than the configured one.
 _MAX_SPAWN_HEADING_CHANGE = 0.35
-
 
 class VehicleFactory:
     """Creates platoon vehicles with matched physics and correct geometry."""
@@ -151,7 +105,7 @@ class VehicleFactory:
         #: Set by SimulationManager from the run duration and cruise speed.
         self._forward_required: float = forward_required_m
 
-    # -- blueprints --------------------------------------------------------- #
+    # blueprints
     def resolve_blueprint(self, preferred: str, fallbacks: Sequence[str] = ()) -> Any:
         """Find a usable blueprint, trying the preferred id then fallbacks."""
         candidates: List[str] = [preferred] + [f for f in fallbacks if f != preferred]
@@ -191,7 +145,7 @@ class VehicleFactory:
         """Requested-to-actual blueprint mapping, for the run metadata."""
         return dict(self._resolved_blueprints)
 
-    # -- lane geometry ------------------------------------------------------ #
+    # lane geometry
     def _spawn_waypoint(self) -> Any:
         """Waypoint at the configured spawn point, projected onto the lane."""
         carla = get_carla()
@@ -230,18 +184,7 @@ class VehicleFactory:
         return (cfg.size - 1) * (cfg.initial_gap_m + nominal_length)
 
     def _measure_forward(self, waypoint: Any, distance: float) -> float:
-        """Continuous drivable lane AHEAD of ``waypoint``, metres.
-
-        The platoon is *placed* using the lane behind the head vehicle, but the
-        leader *drives* on the lane ahead, and it needs far more of it: 80 s at
-        22 m/s is roughly 1.8 km. Selecting a spawn point on the strength of the
-        lane behind it alone put the leader onto a stretch that ran out, which
-        is why it left the carriageway within seconds on Town04.
-
-        Junctions are permitted here -- a 1.8 km highway route will contain
-        them -- but the walk always takes the straightest continuation, matching
-        what LaneCentrePath does when it builds the path the leader follows.
-        """
+        """Continuous drivable lane AHEAD of ``waypoint``, metres."""
         current = waypoint
         travelled = 0.0
         steps = 0
@@ -293,24 +236,7 @@ class VehicleFactory:
         return travelled
 
     def _posted_speed_limit_kmh(self, waypoint: Any) -> Optional[float]:
-        """Lowest posted limit on the stretch AT this spawn point, km/h.
-
-        Over a fixed, short lookahead rather than the whole route. This runs
-        once per candidate spawn point, and ``get_landmarks_of_type`` walks the
-        OpenDRIVE topology internally, so its cost is the lookahead's cost:
-        asking over the full forward requirement made spawn selection scale
-        with the run's DURATION, and an 80 s scenario (2.3 km) hung the scan
-        for tens of minutes across a map's worth of candidates.
-
-        The question here is only what kind of road this is -- motorway or slip
-        road -- which the next few hundred metres answer. A limit change far
-        down the route is the leader's problem at run time, and
-        PlatoonPipeline measures the leader's actual speed for exactly that.
-
-        ``None`` means "could not tell" -- an older build without landmark
-        support, or a map whose OpenDRIVE posts no limits -- and is ranked
-        neutrally rather than treated as a failure.
-        """
+        """Lowest posted limit on the stretch AT this spawn point, km/h."""
         try:
             landmarks = waypoint.get_landmarks_of_type(
                 _POSTED_LIMIT_LOOKAHEAD_M, _SPEED_LIMIT_SIGN_TYPE
@@ -328,24 +254,7 @@ class VehicleFactory:
         return min(limits) if limits else None
 
     def _speed_limit_rank(self, limit_kmh: Optional[float]) -> int:
-        """Rank a candidate by whether the platoon belongs on that road.
-
-        A highway platooning experiment commands ``target_cruise_kmh``, and a
-        stretch posted far below it is a slip road or an urban street: the
-        wrong venue for the experiment whatever the geometry says. Town04's
-        motorway is the intended one, and auto-selection used to pass over it
-        for a 30 km/h section that happened to have a longer straight.
-
-        This is a venue criterion, NOT a claim about the leader's speed. The
-        Traffic Manager steers while the leader's own profile drives the
-        pedals (see LeaderAgent._tick_autopilot), so a low limit does not by
-        itself cap the leader. Whether the leader actually fails to reach its
-        commanded speed is measured in PlatoonPipeline, not inferred here.
-
-        The test is not ``limit >= target``: the Traffic Manager is permitted
-        to exceed the limit by up to the margin clamp, so a 50 km/h road
-        carries an 80 km/h platoon perfectly well.
-        """
+        """Rank a candidate by whether the platoon belongs on that road."""
         if limit_kmh is None:
             return _LIMIT_UNKNOWN
         target = self._config.target_cruise_kmh
@@ -404,20 +313,7 @@ class VehicleFactory:
         )
 
     def _find_usable_spawn_point(self, needed: float) -> int:
-        """Scan the map for a spawn point with enough straight lane behind it.
-
-        Map geometry is a hard precondition for a platoon: it needs a straight,
-        junction-free stretch at least ``(size-1) * (gap + length)`` long. Which
-        spawn points satisfy that differs between maps *and* between CARLA
-        builds, so a hard-coded index cannot be portable — the shipped default
-        of 0 is unusable on Town04 under CARLA 0.9.16, where that lane bends
-        ~89 degrees through a junction.
-
-        Rather than require every user to run a diagnostic and edit a config,
-        the factory measures the map it is actually given and selects a spawn
-        point that works. The choice is logged and recorded in the run metadata,
-        so the run remains reproducible and the selection is auditable.
-        """
+        """Scan the map for a spawn point with enough straight lane behind it."""
         carla = get_carla()
         spawn_points = self._map.get_spawn_points()
         # Announced because it is the one startup step that can take a
@@ -512,25 +408,7 @@ class VehicleFactory:
         return best_index
 
     def _walk_back(self, waypoint: Any, distance: float) -> Any:
-        """Walk backwards along the lane, staying on the same road where possible.
-
-        ``waypoint.previous()`` can return several branches at a junction.
-        Preferring the branch with the same ``road_id``/``lane_id`` keeps the
-        platoon in a single lane; only when no such branch exists does it fall
-        back to the first option, and it says so.
-
-        **Progress is measured, not assumed.** ``previous()`` can return a
-        waypoint at (or very near) the current position — at a road boundary,
-        inside a junction, or where the lane's ``s`` parameter does not advance.
-        Decrementing the distance budget on such a step consumes the budget
-        without moving, and every follower is then placed on top of the leader.
-
-        This was observed on CARLA 0.9.16 / Town04: all three vehicles spawned
-        at the same point and the reported gap was exactly minus one vehicle
-        length, i.e. exactly zero longitudinal separation. The walk now tracks
-        achieved displacement and fails with a diagnosis rather than returning
-        a waypoint that has not moved.
-        """
+        """Walk backwards along the lane, staying on the same road where possible."""
         remaining = distance
         current = waypoint
         achieved = 0.0
@@ -629,7 +507,7 @@ class VehicleFactory:
             transform.rotation,
         )
 
-    # -- spawning ----------------------------------------------------------- #
+    # spawning
     def _spawn_actor(self, blueprint: Any, transform: Any, label: str) -> Any:
         """Spawn one actor, reporting the usual causes clearly on failure."""
         actor = self._world.try_spawn_actor(blueprint, self._lifted(transform))
@@ -645,27 +523,7 @@ class VehicleFactory:
         return actor
 
     def spawn_platoon(self, settle: Optional[Callable[[], Any]] = None) -> List[Vehicle]:
-        """Spawn the full platoon, leader first, along a single lane.
-
-        Args:
-            settle: Callable advancing the world one step. **Required in
-                synchronous mode**, which is the only mode this project uses.
-
-        CARLA publishes actor state through the world *snapshot*, which only
-        advances on ``tick()``. A freshly spawned actor therefore reports the
-        origin from ``get_transform()`` until the world has ticked at least
-        once, and its collision volume is not registered either — so
-        overlapping spawns succeed.
-
-        Measuring geometry before ticking was the defect behind a live failure
-        on CARLA 0.9.16: every follower reported a bumper-to-bumper gap of
-        exactly minus one vehicle length, because every actor returned the
-        origin and the longitudinal separation was exactly zero. The offline
-        fake published the spawn transform immediately, so no test could catch
-        it; the fake now models the delay and the failure reproduces.
-
-        Returns vehicles ordered front to back: index 0 is the leader.
-        """
+        """Spawn the full platoon, leader first, along a single lane."""
         def advance() -> None:
             if settle is not None:
                 settle()
@@ -763,16 +621,9 @@ class VehicleFactory:
         self._verify_spawn_geometry(vehicles)
         return vehicles
 
-    # -- physics matching --------------------------------------------------- #
+    # physics matching
     def _match_physics(self, vehicles: Sequence[Vehicle]) -> None:
-        """Force every follower to the leader's physics parameters.
-
-        The brief lists "trucks must have similar engine and brake performance"
-        as a precondition. Copying the leader's ``VehiclePhysicsControl``
-        *enforces* it, turning an assumption into a guarantee. Without this, a
-        follower with weaker brakes would make the emergency-braking results a
-        measurement of asset mismatch rather than of the controller.
-        """
+        """Force every follower to the leader's physics parameters."""
         if len(vehicles) < 2:
             return
         try:
@@ -794,7 +645,7 @@ class VehicleFactory:
             matched, len(vehicles) - 1, getattr(reference, "mass", float("nan")),
         )
 
-    # -- verification ------------------------------------------------------- #
+    # verification
     def _verify_spawn_geometry(self, vehicles: Sequence[Vehicle]) -> None:
         """Measure and report the achieved gaps.
 

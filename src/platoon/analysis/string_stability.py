@@ -1,45 +1,4 @@
-"""String stability measurement.
-
-The project's headline metric. A platoon is **string stable** if a disturbance
-introduced by the leader decays as it propagates down the string, and unstable
-if it grows — in which case a platoon long enough will always eventually
-collide, regardless of how well any individual vehicle tracks its target.
-
-Definition used here
---------------------
-String stability is a property of the spacing-error propagation transfer
-function
-
-    Gamma(jw) = E_i(jw) / E_{i-1}(jw)
-
-where ``E_i`` is the spacing error of the *i*-th follower. The platoon is
-string stable when ``|Gamma(jw)| < 1`` for all frequencies of interest.
-
-Measured, not derived
----------------------
-``Gamma`` could be written down analytically for a linear model of this system.
-It is deliberately *measured* instead, because the real loop contains a
-saturating actuator, a nonlinear pedal map, a jerk limiter, a Kalman filter, a
-quantised communication link and a discrete-time controller. An analytic result
-would describe a system that is not the one under test; the measurement
-describes the one that is.
-
-Why a sinusoid and not a step
------------------------------
-String stability is frequency dependent, and a step excites every frequency at
-once. Phase 1 demonstrated exactly why this matters: at identical gains a
-leader *step* produced a peak-error ratio of 0.886 — apparently stable — while
-a *sinusoid* at 0.067 Hz produced a gain of 1.05 — actually unstable. A step's
-peak-error ratio is not ``|Gamma|`` and cannot substitute for it.
-
-Amplitude extraction
---------------------
-The response amplitude is obtained by projecting the error signal onto the
-excitation frequency (a single-bin DFT), rather than by taking peak-to-peak.
-Peak-to-peak is corrupted by any transient, drift or noise in the window; the
-projection rejects everything outside the excitation bin, which is the whole
-reason for using a single-frequency input.
-"""
+"""String stability measurement."""
 
 from __future__ import annotations
 
@@ -56,40 +15,14 @@ __all__ = [
 
 
 def _finite(samples: Sequence[float]) -> List[Tuple[int, float]]:
-    """Finite samples, each PAIRED WITH ITS ORIGINAL INDEX.
-
-    A single infinity poisons the whole transform: the amplitude, every gain
-    derived from it and the stability verdict all become NaN, and the report
-    then says "UNSTABLE" for what is actually a measurement failure. A gap
-    error is infinite when a follower has no tracked target, which is a real
-    condition worth excluding rather than propagating.
-
-    The index must survive the exclusion. This returned a bare list, and
-    :func:`harmonic_amplitude` then used each sample's POSITION IN THAT LIST as
-    its time, so every sample after a dropout was projected as though it had
-    arrived ``k*dt`` earlier than it did. That is a time warp, not a gap: it
-    rotates the phase of the remainder of the record against the excitation and
-    silently biases the amplitude the whole metric is built on. Measured on a
-    clean 2 m sinusoid at the standard 0.067 Hz excitation, a 2 s dropout --
-    well within the ``estimation.max_dropout_ticks`` the tracker tolerates --
-    shifted the recovered amplitude by 4.3%.
-    """
+    """Finite samples, each PAIRED WITH ITS ORIGINAL INDEX."""
     return [(i, v) for i, v in enumerate(samples) if math.isfinite(v)]
 
 
 def harmonic_amplitude(
     samples: Sequence[float], dt: float, frequency_hz: float
 ) -> Tuple[float, float]:
-    """Amplitude and phase of ``samples`` at a single frequency.
-
-    Single-bin DFT: the signal is projected onto ``cos`` and ``sin`` at the
-    excitation frequency, which rejects drift, transients and broadband noise
-    outside that bin. Returns ``(amplitude, phase_radians)``.
-
-    The mean is removed first so a constant spacing offset — which every
-    follower has, and which carries no information about *propagation* —
-    cannot inflate the amplitude.
-    """
+    """Amplitude and phase of ``samples`` at a single frequency."""
     finite = _finite(samples)
     n = len(finite)
     if n < 4:
@@ -97,17 +30,10 @@ def harmonic_amplitude(
     mean = sum(value for _index, value in finite) / n
     omega = 2.0 * math.pi * frequency_hz
 
-    # Least-squares projection onto cos and sin at the excitation frequency,
-    # rather than the textbook (2/N) DFT normalisation.
-    #
-    # The two are IDENTICAL on a complete record over whole periods, where the
-    # basis is orthogonal and sum(cos^2) = sum(sin^2) = N/2, sum(cos*sin) = 0.
-    # They differ exactly where this metric is used in anger: with samples
-    # missing, the (2/N) scaling still assumes a complete record, so a dropout
-    # biases the recovered amplitude by however much the surviving samples
-    # happen to over- or under-represent each phase. The normal equations use
-    # the basis actually sampled and stay unbiased. Measured on a clean 2 m
-    # tone with a 5 s hole: (2/N) drifts ~2.9%, least squares stays inside 0.1%.
+    # Least-squares projection onto cos and sin at the excitation frequency, rather than
+    # the textbook (2/N) DFT normalisation. The two are IDENTICAL on a complete record
+    # over whole periods, where the basis is orthogonal and sum(cos^2) = sum(sin^2) =
+    # N/2, sum(cos*sin) = 0.
     cos_cos = sin_sin = cos_sin = 0.0
     x_cos = x_sin = 0.0
     for index, value in finite:

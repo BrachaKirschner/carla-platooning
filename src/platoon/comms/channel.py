@@ -1,38 +1,4 @@
-"""Simulated V2V communication channel.
-
-CARLA models no communication whatsoever, so every property of the link is
-ours to define — and therefore ours to justify. This module is the one place
-where those choices live, so a reviewer can read the entire communication model
-in one file rather than inferring it from scattered constants.
-
-Three properties are modelled, each because it changes the controller's
-behaviour in a way the others do not:
-
-**Latency.** A message describes the sender at ``t_send`` but is only usable at
-``t_recv``. The controller therefore acts on information that is already
-50–100 ms old, and at 22 m/s that is over two metres of travel. Latency is not
-a nuisance parameter: it is the reason the fusion layer must extrapolate rather
-than fuse naively.
-
-**Jitter.** Variable delay means messages can be *reordered*. A receiver that
-assumes monotonic arrival will occasionally regress its state estimate to older
-information, which produces a transient in the exact direction the vehicle was
-already moving. The channel therefore delivers in arrival order and the
-receiver filters by sequence number.
-
-**Bursty loss.** Real DSRC/C-V2X loss is correlated, not independent: shadowing
-by an intervening vehicle or a bridge removes a run of consecutive messages.
-Ten isolated losses out of a hundred are almost invisible to an estimator that
-predicts through gaps; one burst of ten is a 1 s blackout at 10 Hz, and that is
-what forces the DEGRADED fallback. Modelling loss as i.i.d. would make the
-degradation experiments look far more benign than reality.
-
-Determinism
------------
-Every random draw comes from a seeded generator derived from the master seed.
-A dropout pattern that varied between runs would make the Phase 6 degradation
-sweep unreproducible, and would silently break the guarantee Phase 0 enforces.
-"""
+"""Simulated V2V communication channel."""
 
 from __future__ import annotations
 
@@ -149,7 +115,7 @@ class V2VChannelModel:
         #: case that might behave differently.
         self._outages: List[Tuple[float, float]] = []
 
-    # -- scripted outages ---------------------------------------------------- #
+    # scripted outages
     def add_outage(self, start: float, end: float) -> None:
         """Schedule a total link blackout between two simulation times.
 
@@ -166,7 +132,7 @@ class V2VChannelModel:
     def in_outage(self, now: float) -> bool:
         return any(start <= now <= end for start, end in self._outages)
 
-    # -- transmission ------------------------------------------------------- #
+    # transmission
     def send(self, msg: V2VMessage, now: float, receivers: Sequence[int] = ()) -> None:
         """Queue ``msg`` for delivery to each receiver.
 
@@ -201,54 +167,14 @@ class V2VChannelModel:
             )
 
     def _draw_latency(self) -> float:
-        """Latency sample, clamped to be strictly positive.
-
-        A Gaussian about the mean is the standard first-order model.
-
-        The clamp is a small positive epsilon, NOT one simulation timestep --
-        an earlier version of this docstring claimed the latter. The epsilon
-        is what matters: ``receive`` delivers a message once
-        ``deliver_at <= now``, so any strictly positive latency pushes
-        delivery past the tick the message was sent in, and the "arrives
-        instantly, models a perfect link" failure cannot occur. Verified by
-        measurement: with the shipped 50 ms mean and 10 ms jitter, where half
-        the samples fall below one 50 ms timestep, zero of 4000 deliveries
-        arrived in the tick they were sent.
-
-        What a sub-tick sample does cause is quantisation UPWARD: the receiver
-        polls on tick boundaries, so a drawn 43 ms is observed as 50 ms and a
-        drawn 51 ms as 100 ms. The configured mean is therefore a property of
-        the transport model, not the delay the controller experiences -- with
-        the defaults, drawn 50 ms is delivered at a mean of about 75 ms.
-        ``V2VMessage.latency`` reports the transport delay by design (see its
-        docstring); ``V2VMessage.age(now)`` is the quantity that includes the
-        quantisation, and it is what the staleness and extrapolation logic
-        reads, so the control path sees the true delay.
-        """
+        """Latency sample, clamped to be strictly positive."""
         latency = self._cfg.latency_mean_s
         if self._cfg.latency_jitter_s > 0:
             latency += float(self._rng.normal(0.0, self._cfg.latency_jitter_s))
         return max(latency, 1e-9)
 
     def _draw_loss(self, sender_id: int, receiver_id: int) -> bool:
-        """Whether this message is lost, with correlated bursts.
-
-        A burst is started with probability ``q`` and then drops ``L``
-        consecutive messages, so loss arrives as a renewal process: on average
-        ``1/q`` trials elapse before a burst begins, of which ``1/q - 1`` are
-        delivered, and then ``L`` are dropped. The steady-state loss rate is
-        therefore ``L / (L + 1/q - 1)``, and setting that equal to the
-        configured ``p`` gives
-
-            q = p / (L*(1 - p) + p)
-
-        The naive ``q = p / L`` is *not* correct: at p=0.3, L=5 it yields a
-        measured loss of 24%, not 30%. That matters because
-        ``dropout_probability`` is a sweep axis — a 6-point discrepancy would
-        mislabel every degradation result and confound comparisons across
-        burst lengths, which is precisely the comparison the parameter exists
-        to enable. (Verified: the corrected form measures 30.0%.)
-        """
+        """Whether this message is lost, with correlated bursts."""
         link = (sender_id, receiver_id)
         remaining = self._burst_remaining.get(link, 0)
         if remaining > 0:
@@ -266,7 +192,7 @@ class V2VChannelModel:
             return True
         return False
 
-    # -- reception ---------------------------------------------------------- #
+    # reception
     def receive(self, receiver_id: int, now: float) -> List[V2VMessage]:
         """Messages whose delivery time has arrived, in arrival order."""
         delivered: List[V2VMessage] = []
@@ -356,7 +282,7 @@ class V2VChannelModel:
             messages_dropped=statistics.dropped,
         )
 
-    # -- introspection ------------------------------------------------------- #
+    # introspection
     def statistics(self, receiver_id: int) -> ChannelStatistics:
         return self._statistics.setdefault(receiver_id, ChannelStatistics())
 

@@ -1,50 +1,4 @@
-"""Statistics for reporting results across repetitions.
-
-Every number produced by this project so far has come from a *single* run. That
-is enough to demonstrate a mechanism and to catch a defect, but it is not
-enough to report a result: a single run gives no indication of how much of the
-observed value is the condition and how much is the particular seed.
-
-This module supplies the aggregation that turns per-run KPIs into reportable
-statistics, and it deliberately makes the uncertainty impossible to omit — the
-formatted output always carries an interval.
-
-Design decisions
-----------------
-
-**Student's t, not the normal approximation.** Repetition counts in this
-project are small (5 is the configured default). Measured over 4000 synthetic
-samples at n=5: the t-interval achieves 94.9% coverage against a nominal 95%,
-while the normal approximation achieves only 87.1%. The t critical value at
-4 degrees of freedom is 2.776 against 1.960 — a 42% wider interval. Using the
-normal approximation would overstate every result in this phase.
-
-**Bootstrap for the non-normal statistics.** Means are well behaved; *peaks*
-are not. Peak gap error and peak jerk are extreme-value statistics whose
-sampling distribution is skewed and bounded below, so a t-interval around their
-mean is not meaningful. Those get a percentile bootstrap instead, which assumes
-nothing about the shape.
-
-The percentile bootstrap is **not exact at small n**, and this is measured
-rather than assumed: against Gumbel-distributed peaks at n=8 its coverage is
-87.8% against a nominal 95%, so a bootstrap interval reported here is somewhat
-optimistic. It is still the better choice than a t-interval on a statistic that
-is not normally distributed, but the shortfall belongs in any conclusion drawn
-from a small-n peak comparison. Raising ``experiment.repetitions`` is the
-remedy; bias-corrected accelerated (BCa) bootstrap would be the alternative and
-is not implemented.
-
-**Paired comparison for ablations.** Conditions are run on the *same* derived
-seeds, so the runs are paired: the same leader profile, the same sensor noise
-sequence, the same channel losses. Comparing them pairwise removes the
-seed-to-seed variance that would otherwise dominate, and is why the seed
-derivation in Phase 0 was built to be reproducible per repetition rather than
-per run.
-
-**An effect size, not just a p-value.** A difference can be statistically
-detectable and practically irrelevant. Cohen's d is reported alongside so the
-reader can see which they are looking at.
-"""
+"""Statistics for reporting results across repetitions."""
 
 from __future__ import annotations
 
@@ -233,16 +187,7 @@ class PairedResult:
 def paired_comparison(
     metric: str, a: Sequence[float], b: Sequence[float]
 ) -> PairedResult:
-    """Compare two conditions measured on the same seeds.
-
-    Pairing is what makes small repetition counts usable. Between-seed variance
-    in this system is large — a different leader phase or sensor-noise sequence
-    moves a peak by more than most conditions do — and it cancels exactly when
-    the same seeds are used for both conditions. An unpaired comparison would
-    need many times the repetitions to detect the same effect.
-
-    ``a`` and ``b`` must be ordered by repetition index.
-    """
+    """Compare two conditions measured on the same seeds."""
     left = np.asarray(a, dtype=float)
     right = np.asarray(b, dtype=float)
     if left.size != right.size:

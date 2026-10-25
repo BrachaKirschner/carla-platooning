@@ -1,24 +1,4 @@
-"""Typed configuration schema.
-
-Every tunable in the project lives here as a frozen dataclass with an explicit
-default and a validation rule. Three consequences that matter for a research
-project:
-
-1. **Typos fail loudly.** ``ConfigManager`` rejects unknown keys, so
-   ``time_headway_sec:`` in a YAML file raises at load instead of silently
-   leaving the default in place and producing a run whose results do not mean
-   what the filename claims.
-2. **Physical constraints are enforced at load.** The CARLA substepping
-   constraint and the string-stability precondition are checked before the
-   server is even contacted.
-3. **The whole schema hashes.** The config hash goes into the run directory
-   name, so two runs with identical hashes are guaranteed to have identical
-   parameters.
-
-Sections for Phases 2-6 are defined now with sensible defaults. They are inert
-until the corresponding phase consumes them, but their presence keeps the
-config file -- and therefore the archived run metadata -- stable over time.
-"""
+"""Typed configuration dataclasses and validation rules."""
 
 from __future__ import annotations
 
@@ -60,9 +40,7 @@ def _require(condition: bool, message: str, path: str) -> None:
         raise ConfigValidationError(message, path)
 
 
-# --------------------------------------------------------------------------- #
 # CARLA connection
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class CarlaConfig:
     """Connection parameters for the CARLA server."""
@@ -108,16 +86,10 @@ class CarlaConfig:
         _require(bool(self.map_name), "map_name must not be empty", f"{path}.map_name")
 
 
-# --------------------------------------------------------------------------- #
 # Simulation
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class SimulationConfig:
-    """Synchronous-mode world settings.
-
-    The defaults implement the architecture's first hard commitment: fixed
-    timestep, synchronous mode, deterministic physics substepping.
-    """
+    """Synchronous world settings and fixed-timestep physics options."""
 
     #: 20 Hz. Sets the resolution floor for the reaction-time KPI (50 ms), so
     #: any tightening of that KPI must be accompanied by a smaller value here.
@@ -194,19 +166,10 @@ class SimulationConfig:
         return self.max_ticks * self.fixed_delta_seconds
 
 
-# --------------------------------------------------------------------------- #
 # Spacing policy and platoon
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class SpacingConfig:
-    """Longitudinal spacing policy.
-
-    Default is constant time headway, per the architecture review: a constant
-    *distance* policy is provably string-unstable without communication, and
-    is retained only as the Phase 6 baseline condition.
-
-    Desired gap, constant time headway:  ``d = standstill_gap_m + h * v_ego``
-    """
+    """Longitudinal spacing policy."""
 
     policy: str = SpacingPolicyType.CONSTANT_TIME_HEADWAY.value
     #: Gap held at zero speed, metres.
@@ -270,17 +233,10 @@ class PlatoonConfig:
 
     #: Total vehicles including the leader. Constrained to 2-5 by the brief.
     size: int = 3
-    #: A box truck ("carlacola"), not the firetruck. The firetruck was chosen
-    #: originally only because it is the longest truck asset, which stresses the
-    #: spacing geometry; but an emergency vehicle is a poor stand-in for a
-    #: freight platoon in a report, and its length gains nothing that the
-    #: configured gap does not already control.
+    #: Box-truck blueprint used for the platoon.
     leader_blueprint: str = "vehicle.carlamotors.carlacola"
     follower_blueprint: str = "vehicle.carlamotors.carlacola"
-    #: Ordered fallbacks tried when the preferred blueprint is absent. CARLA
-    #: truck assets vary by build, so a hard-coded id is a portability trap.
-    #: Ordered most to least truck-like; emergency vehicles come last because
-    #: they are a visual misrepresentation of a freight platoon.
+    #: Fallbacks for CARLA builds that do not contain the preferred truck.
     blueprint_fallbacks: Tuple[str, ...] = (
         "vehicle.carlamotors.carlacola",
         "vehicle.carlamotors.european_hgv",
@@ -297,35 +253,11 @@ class PlatoonConfig:
     initial_gap_m: float = 20.0
     initial_speed_kmh: float = 0.0
     target_cruise_kmh: float = 80.0
-    #: How far a follower's speed governor may exceed the platoon cruise
-    #: speed, km/h. This represents the road speed limit, not the leader's
-    #: speed: with zero margin the governor saturates at exactly the leader's
-    #: velocity and the follower can never close a residual gap, leaving a
-    #: permanent spacing offset that looks like integrator failure.
-    #: How far a follower's speed governor sits above the cruise target, km/h.
-    #:
-    #: This is closing headroom, not a tolerance. A follower capped at the
-    #: leader's own speed can match it but can never recover lost distance, so
-    #: any gap that opens is permanent.
-    #:
-    #: 25 km/h puts the ceiling at 105 km/h, above both the 80 km/h target and a
-    #: 90 km/h road limit -- which the leader may run at on a fast section,
-    #: where the traffic-manager margin is zero because no margin is needed to
-    #: reach the target there.
+    #: How far a follower's speed governor may exceed the platoon cruise speed, km/h.
     follower_speed_margin_kmh: float = 25.0
-    #: Spawn-point index on the chosen map; the platoon is laid out backwards
-    #: along the lane from here using the OpenDRIVE topology.
-    #:
-    #: **-1 means auto-select**, and is the default. A platoon needs a
-    #: straight, junction-free stretch at least (size-1)*(gap+length) long, and
-    #: which spawn points satisfy that differs between maps AND between CARLA
-    #: builds -- index 0 on Town04 bends ~89 degrees through a junction under
-    #: CARLA 0.9.16. A hard-coded index therefore cannot be portable, so the
-    #: factory measures the map it is given and picks the straightest stretch
-    #: that fits, logging and recording its choice.
-    #:
-    #: Set a non-negative value to pin a specific spawn point; it is then used
-    #: as given and validated rather than searched for.
+    #: Spawn-point index on the chosen map; the platoon is laid out backwards along the
+    #: lane from here using the OpenDRIVE topology. **-1 means auto-select**, and is the
+    #: default.
     spawn_point_index: int = -1
     platoon_id: int = 1
 
@@ -375,17 +307,10 @@ class PlatoonConfig:
         return (self.target_cruise_kmh + self.follower_speed_margin_kmh) / 3.6
 
 
-# --------------------------------------------------------------------------- #
 # Sensors (Phase 2)
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class RadarConfig:
-    """Primary gap sensor.
-
-    Radar leads over LiDAR per the architecture review: it reports range and
-    range-rate natively, so the gap estimate needs no clustering or tracking
-    front-end and stays robust under partial occlusion.
-    """
+    """Radar settings for range, range-rate, and target association."""
 
     enabled: bool = True
     horizontal_fov_deg: float = 15.0
@@ -397,15 +322,10 @@ class RadarConfig:
     location: Tuple[float, float, float] = (2.5, 0.0, 1.0)
     rotation_pitch_deg: float = 0.0
 
-    #: MEASURED noise characteristics of this radar, used for the clustering
-    #: bias correction. These are physical properties of the sensor, NOT filter
-    #: tuning -- ``estimation.range_std`` is the separate, tunable quantity the
-    #: Kalman filter assumes. Using the filter's value for the bias correction
-    #: scales the correction by the ratio between them and can easily make the
-    #: bias worse than leaving it uncorrected.
-    #: Like the throttle map, these must be measured against the real CARLA
-    #: radar before results are reported; the defaults describe the offline
-    #: stand-in.
+    #: MEASURED noise characteristics of this radar, used for the clustering bias
+    #: correction. These are physical properties of the sensor, NOT filter tuning --
+    #: ``estimation.range_std`` is the separate, tunable quantity the Kalman filter
+    #: assumes.
     range_noise_std: float = 0.08          # m
     range_rate_noise_std: float = 0.04     # m/s
 
@@ -458,7 +378,8 @@ class LidarConfig:
 class GnssConfig:
     """Absolute positioning. Deliberately noisy: relative gap must come from
     radar, never from differencing two GNSS fixes (which compounds both
-    errors)."""
+    errors).
+    """
 
     enabled: bool = True
     noise_lat_stddev: float = 1e-6
@@ -496,9 +417,7 @@ class SensorsConfig:
         )
 
 
-# --------------------------------------------------------------------------- #
 # V2V (Phase 3)
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class EstimationConfig:
     """Target association and gap filtering (Phase 2).
@@ -508,14 +427,7 @@ class EstimationConfig:
     about rather than swept blindly.
     """
 
-    #: Which estimator drives the controller.
-    #:
-    #: Defaults to "ground_truth" deliberately. It is the condition that needs
-    #: no sensor suite attached, so every scenario inherits something that
-    #: works; and it is retained permanently as the Phase 6 control condition
-    #: that separates estimator error from controller error. Scenarios testing
-    #: perception set "sensor" explicitly, which makes the estimator an
-    #: explicit experimental variable rather than an inherited default.
+    #: Which estimator drives the controller. Defaults to "ground_truth" deliberately.
     estimator: str = "ground_truth"    # {"ground_truth", "sensor", "fused"}
 
     #: Which ranging sensor drives association when estimator is "sensor" or
@@ -637,7 +549,8 @@ class EstimationConfig:
 @dataclass(frozen=True, slots=True)
 class V2VConfig:
     """Simulated V2V link. CARLA models no communication, so every property
-    here is ours to define -- and to sweep in Phase 6."""
+    here is ours to define -- and to sweep in Phase 6.
+    """
 
     enabled: bool = True
     send_rate_hz: float = 10.0
@@ -664,22 +577,8 @@ class V2VConfig:
     #: much longer than ``degrade_after_s``: opening the gap is cheap and
     #: safe, closing it is neither, so recovery is the conservative direction.
     recover_after_s: float = 3.0
-    #: Rate at which the commanded GAP is allowed to change during a
-    #: degraded-mode transition, m/s.
-    #:
-    #: Specified in gap units rather than headway units deliberately. A
-    #: headway rate is speed-dependent -- 0.2 s/s opens the gap at 4.4 m/s at
-    #: 22 m/s but only 2.0 m/s at 10 m/s -- whereas what actually constrains
-    #: the manoeuvre is the follower's ability to hold a speed differential,
-    #: which is a gap rate. Measured: a 0.2 s/s ramp demanded a 4.4 m/s gap
-    #: opening rate, requiring a sustained 4.4 m/s speed deficit that the
-    #: comfort-limited controller could not establish, producing a 13.8 m
-    #: transient spacing error and a jerk violation.
-    #:
-    #: 1.0 m/s takes ~18 s to open the 17.6 m between the nominal and degraded
-    #: gaps at cruise. That is slow by design: the platoon is *already* at a
-    #: safe distance when the transition starts, so there is nothing to gain
-    #: from rushing it and a comfort violation to lose.
+    #: Rate at which the commanded GAP is allowed to change during a degraded-mode
+    #: transition, m/s. Specified in gap units rather than headway units deliberately.
     gap_transition_rate_ms: float = 1.0
 
     def validate(self, path: str = "v2v") -> None:
@@ -736,29 +635,14 @@ class V2VConfig:
         )
 
 
-# --------------------------------------------------------------------------- #
 # Control (Phase 4)
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class LongitudinalConfig:
-    """CACC gap-regulation law.
-
-    ``a_des = kp*e + kd*range_rate + kff*predecessor_accel``
-
-    ``kff`` is the V2V-only feedforward term. It is what makes short-headway
-    following string stable, and setting it to zero is exactly the Phase 6
-    "ACC vs CACC" ablation.
-    """
+    """CACC gap-regulation law."""
 
     controller: str = "cacc"          # {"pid", "cacc"}
     #: Selected by scripts/tune_gains.py as the lowest-peak-error gain set that
-    #: satisfies every comfort constraint with margin. The sweep showed kd=0.60
-    #: to be under-damped at h=0.6 s: it left a 2.7 m peak spacing error under a
-    #: 20 km/h leader step and an error gain slightly ABOVE 1 (the disturbance
-    #: grew along the string).
-    #: THESE GAINS WERE FITTED AGAINST THE OFFLINE VEHICLE MODEL. Re-run
-    #: scripts/tune_gains.py against the CARLA build used for reported results;
-    #: gains do not transfer between vehicle models.
+    #: satisfies every comfort constraint with margin.
     kp: float = 0.60
     ki: float = 0.02
     kd: float = 1.40
@@ -770,37 +654,15 @@ class LongitudinalConfig:
     max_jerk: float = 1.0             # m/s^3, comfort limit (KPI: < 1.0)
     #: Low-pass corner on the acceleration command, Hz.
     accel_filter_hz: float = 5.0
-    #: Time constant over which the feedforward gain is ramped in or out when
-    #: the V2V link appears or disappears, seconds. Switching instantly would
-    #: step the command by kff*a_pred -- 2.2 m/s^2 at kff=0.55 behind a
-    #: 4 m/s^2 braking predecessor, a jerk violation on its own. Short relative
-    #: to the headway widening the planner commands in parallel, so the two
-    #: transitions do not fight each other.
-    #: Fraction of ``max_jerk`` the controller actually commands.
-    #:
-    #: The KPI is on REALISED jerk, but the limiter acts on the COMMAND, and
-    #: the plant does not track it exactly: the mapper's inner loop and the
-    #: first-order actuator response overshoot the commanded rate. Measured
-    #: with the limiter set to the full 1.0 m/s^3, realised p99 was 1.27 --
-    #: a 27% amplification. Commanding 75% of the limit leaves margin for it.
-    #: This is a controller-side allowance for a measured plant property, not
-    #: a relaxation of the KPI, which is still evaluated at its full value.
-    #:
-    #: DEFAULTS TO 1.0 (no margin). The amplification is not uniform: it was
-    #: measured at 27% in the emergency-braking scenario, where the pedal
-    #: repeatedly crosses the throttle/brake boundary, and at ~0% in the Phase 1
-    #: step, where it does not. A blanket margin therefore costs tracking where
-    #: it buys nothing -- measured, 0.75 pushed the Phase 1 step peak gap error
-    #: from 1.65 m to 2.48 m to buy 0.13 m/s^3 of headroom that scenario did not
-    #: need. Scenarios that traverse the crossover set it explicitly.
+    #: Time constant over which the feedforward gain is ramped in or out when the V2V
+    #: link appears or disappears, seconds. Switching instantly would step the command
+    #: by kff*a_pred -- 2.2 m/s^2 at kff=0.55 behind a 4 m/s^2 braking predecessor, a
+    #: jerk violation on its own.
     jerk_command_fraction: float = 1.0
-    #: How far BELOW target the gap may be while a speed deficit still counts
-    #: as divergence rather than as a commanded gap-opening manoeuvre, metres.
-    #:
-    #: A follower that is much slower than the vehicle ahead while its gap has
-    #: already reached target can only fall further behind. One that is slower
-    #: while its gap is well below a raised target is executing a cut-in or
-    #: degraded-mode response, and the comfort limit should still bind.
+    #: How far BELOW target the gap may be while a speed deficit still counts as
+    #: divergence rather than as a commanded gap-opening manoeuvre, metres. A follower
+    #: that is much slower than the vehicle ahead while its gap has already reached
+    #: target can only fall further behind.
     recovery_gap_margin_m: float = 2.0
     #: How much the jerk limit is relaxed while recovering. Still bounded, so
     #: recovery cannot become a step change.
@@ -812,31 +674,8 @@ class LongitudinalConfig:
     #: that ought to be smooth.
     recovery_speed_deficit_ms: float = 2.0
     kff_ramp_s: float = 0.5
-    #: Low-pass corner applied to the feedforward term, Hz.
-    #:
-    #: Necessary, not cosmetic. The transmitted acceleration is the sender's
-    #: *actual* acceleration, which carries the perception-noise ripple
-    #: documented in PHASE2 §3.5. Feeding it forward unfiltered multiplies that
-    #: ripple by kff and injects it straight into the pedal command -- and
-    #: because each follower transmits its own now-noisier acceleration, the
-    #: ripple AMPLIFIES down the string even while the spacing error
-    #: attenuates. Measured at kff=0.7: acceleration ripple grew 0.0055 ->
-    #: 0.0810 m/s^2/tick from leader to fourth follower, with peak jerk 4.99
-    #: m/s^3 against a 1.0 KPI.
-    #:
-    #: Selected by measurement across the excitation band, not by rule of
-    #: thumb. The filter is not free: at 0.0667 Hz a 0.6 Hz corner costs 6.3
-    #: deg (264 ms) of phase, which is MORE delay than the ~100 ms of
-    #: information age the feedforward exists to remove. Measured at kff=0.55:
-    #:
-    #:   corner   gain @0.067Hz  jerk    gain @0.125Hz  jerk
-    #:   1.5 Hz       0.989      1.07        0.816      1.02
-    #:   1.0 Hz       0.983      0.98        0.826      1.01
-    #:   0.6 Hz       0.975      0.88        0.829      1.08
-    #:
-    #: 1.0 Hz dominates: lower phase cost than 0.6 Hz and better comfort at the
-    #: harder excitation frequency than either neighbour.
-    kff_filter_hz: float = 1.0
+    #: Low-pass corner applied to the feedforward term, Hz. Necessary, not cosmetic.
+    kff_filter_hz: float = 2.0
     #: Proportional gain of the outer speed governor. An ACC-style controller
     #: takes min(gap-control, speed-control): without this the follower would
     #: accelerate without limit whenever the gap is large.
@@ -926,12 +765,9 @@ class LateralConfig:
     max_steer_rad: float = 0.7
     #: Maximum steering change per second, limits actuator rate.
     max_steer_rate: float = 2.0
-    #: Cross-track error above which the path is rejected as belonging to a
-    #: different lane, metres. Roughly four lane widths: a genuine tracking
-    #: error on a highway is well under a metre, whereas a hop into another
-    #: lane group is 10 m or more. Measured on Town04 under CARLA 0.9.16, a
-    #: 14.9 m cross-track error drove the steering to full lock for 71% of the
-    #: run and the leader off the carriageway into a collision.
+    #: Cross-track error above which the path is rejected as belonging to a different
+    #: lane, metres. Roughly four lane widths: a genuine tracking error on a highway is
+    #: well under a metre, whereas a hop into another lane group is 10 m or more.
     max_cross_track_m: float = 6.0
     #: Spatial resolution of the predecessor breadcrumb path, metres.
     path_resolution_m: float = 1.0
@@ -968,24 +804,7 @@ class LateralConfig:
 
 @dataclass(frozen=True, slots=True)
 class MapperConfig:
-    """Inversion of desired acceleration into throttle/brake.
-
-    CARLA's throttle-to-acceleration relation is nonlinear and speed
-    dependent, so a proportional mapping gives sluggish response at low speed
-    and overshoot at high speed. The model used here is physically motivated
-    and analytically invertible:
-
-        a_open(v)  = min(a_max_0, specific_power / max(v, eps))   full throttle
-        a_coast(v) = -(roll_c0 + drag_c2 * v^2)                   zero pedal
-        a(u, v)    = a_coast(v) + u * (a_open(v) - a_coast(v))    throttle
-        a(b, v)    = a_coast(v) - b * brake_authority             brake
-
-    The defaults below are order-of-magnitude values for a loaded truck. They
-    are deliberately *not* assumed correct: ``scripts/calibrate_throttle.py``
-    fits the five coefficients to the actual vehicle and writes
-    ``calibration_path``, and a residual inner loop absorbs whatever the model
-    still misses.
-    """
+    """Inversion of desired acceleration into throttle/brake."""
 
     #: Fitted coefficients, written by the calibration script. Empty -> defaults.
     calibration_path: str = ""
@@ -1015,25 +834,12 @@ class MapperConfig:
     accel_measurement_filter_hz: float = 3.0
 
     #: Dead-band around the coast acceleration, m/s^2. DEFAULTS TO ZERO.
-    #: The inverse map is continuous at the coast point -- both pedals pass
-    #: through exactly zero there -- so no dead-band is needed to prevent
-    #: chatter. A non-zero band actively harms: it pins realised acceleration
-    #: at the coast value inside the band and then produces a jerk step equal
-    #: to the band width when the demand leaves it. Measured at 0.10 m/s^2 the
-    #: resulting spike was ~6 m/s^3, against a 1 m/s^3 KPI. Retained only as a
-    #: study parameter.
     mode_switch_margin: float = 0.0
     mode_switch_hysteresis: float = 0.0
 
-    #: Standstill hold. Below ``standstill_speed`` the vehicle latches a brake
-    #: of ``standstill_brake`` and does not release until the demand exceeds
+    #: Standstill hold. Below ``standstill_speed`` the vehicle latches a brake of
+    #: ``standstill_brake`` and does not release until the demand exceeds
     #: ``standstill_release_accel``.
-    #:
-    #: Without the latch, a stopped vehicle whose acceleration demand hovers
-    #: around zero alternates throttle and brake every tick -- measured at
-    #: 30.4 m/s^3 of jerk from a creep/stop oscillation while the platoon was
-    #: halted. Real vehicles solve this the same way (hill-hold / auto-hold):
-    #: hold the brake and require a definite request to move off.
     standstill_speed: float = 0.15
     standstill_brake: float = 0.30
     standstill_release_accel: float = 0.25
@@ -1043,19 +849,8 @@ class MapperConfig:
     #: both smoother and what a real brake actuator does -- the same argument
     #: that already applies to the governor's release.
     standstill_engage_s: float = 0.4
-    #: Learn the actuator model's scale online from measured response.
-    #:
-    #: `throttle_for` inverts a model fitted offline. On a real vehicle that
-    #: model is wrong -- the shipped fit predicts 1.5 m/s^2 at 15 m/s where the
-    #: CARLA truck delivers far less -- and the error is silent: the throttle
-    #: pins at 1.0 and the gap grows without bound.
-    #:
-    #: With this enabled the mapper compares the acceleration it ASKED for
-    #: against the acceleration MEASURED, and corrects a single multiplicative
-    #: gain. It converges in a few seconds and turns a fatal calibration
-    #: mismatch into a transient. It does not replace `calibrate_throttle.py`,
-    #: which fits the full five-coefficient model offline; it is the safety net
-    #: for when that has not been run against this vehicle.
+    #: Learn the actuator model's scale online from measured response. `throttle_for`
+    #: inverts a model fitted offline.
     adaptive_gain: bool = True
     #: Bounds on the learned gain. Wide enough for a genuine 3x model error,
     #: narrow enough that noise cannot run away with it.
@@ -1130,20 +925,8 @@ class SafetyConfig:
     """Independent safety governor thresholds."""
 
     enabled: bool = True
-    #: TTC below this triggers emergency braking. KPI requires TTC > 1.0 s at
-    #: all times, so the trigger sits above the KPI threshold.
-    #: TTC below which the governor intervenes, seconds.
-    #:
-    #: 2.5 s, not 1.5. The threshold must EXCEED the time the vehicle needs to
-    #: stop, or the intervention is committed too late to prevent the impact it
-    #: exists to prevent. A 10-tonne truck at 16 m/s needs 2.3 s to stop even at
-    #: the 7 m/s^2 emergency rate; at 1.5 s the brake is applied with the
-    #: collision already unavoidable. Measured live at 1.5 s: minimum gap
-    #: 0.058 m and impact decelerations above 200 m/s^2, with the governor
-    #: reporting only 4.8% engagement -- it was firing, just far too late.
-    #:
-    #: Raising it trades some nuisance braking for actually preventing
-    #: collisions, which is the correct trade for a safety governor.
+    #: TTC below this triggers emergency braking. KPI requires TTC > 1.0 s at all times,
+    #: so the trigger sits above the KPI threshold.
     ttc_threshold_s: float = 2.5
     #: Absolute minimum gap regardless of speed, metres.
     min_gap_m: float = 4.0
@@ -1216,9 +999,7 @@ class ControlConfig:
         )
 
 
-# --------------------------------------------------------------------------- #
 # Telemetry and reproducibility
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class LoggingConfig:
     output_root: str = "runs"
@@ -1281,44 +1062,11 @@ class SeedConfig:
 
 @dataclass(frozen=True, slots=True)
 class LeaderConfig:
-    """Scripted leader speed profile.
+    """Scripted leader speed profile."""
 
-    The leader is *not* an autopilot: reproducible experiments need a leader
-    whose velocity trajectory is identical in every repetition, and CARLA's
-    TrafficManager gives no such guarantee. Each profile is an explicit
-    function of simulation time.
-
-    ``sine`` is the string-stability excitation: a sinusoidal speed
-    perturbation whose amplitude is compared vehicle to vehicle to obtain the
-    error gain that is the project's headline metric.
-
-    **Steering.** By default the leader's *lateral* control is handed to CARLA's
-    Traffic Manager (``use_autopilot``), while its *speed* continues to follow
-    the profile below. The reproducibility argument above concerns the velocity
-    trajectory, which the profile still fixes; it never required hand-rolling
-    lane following, and doing so added a class of map-dependent failure the
-    project is not about. See ``use_autopilot``.
-    """
-
-    #: Hand the leader's STEERING to CARLA's Traffic Manager.
-    #:
-    #: The right default for this project: the contribution being assessed is
-    #: the FOLLOWER platooning logic, and the leader only has to be a plausible
-    #: lead vehicle. The Traffic Manager handles junctions, curvature and lane
-    #: discipline correctly on every map because it is part of the simulator.
-    #:
-    #: Hand-rolling it produced lane-graph queries that returned parallel lanes,
-    #: cached paths that went stale, and steering that saturated at full lock on
-    #: a divided highway -- measured on Town04, the leader left the carriageway
-    #: within 24 s. None of it was reproducible offline, where the lane is one
-    #: straight infinite line.
-    #:
-    #: Speed still follows the profile, applied through the Traffic Manager's
-    #: desired-speed control, so constant / step / sine excitation is preserved
-    #: and the experiments are unchanged.
-    #:
-    #: Set false for the project's own lane-follower, which is what Phases 1-6
-    #: measured and remains a legitimate comparison.
+    #: Hand the leader's STEERING to CARLA's Traffic Manager. The right default for this
+    #: project: the contribution being assessed is the FOLLOWER platooning logic, and
+    #: the leader only has to be a plausible lead vehicle.
     use_autopilot: bool = True
 
     #: {"constant", "step", "sine", "brake", "ramp"}
@@ -1338,12 +1086,6 @@ class LeaderConfig:
     #: Rate for the "ramp" profile, m/s^2.
     ramp_accel: float = 0.5
     #: Jerk limit on the leader's own acceleration, m/s^3.
-    #: A speed *step* is a discontinuity in the setpoint, not a licence for a
-    #: discontinuity in acceleration: without this the leader demands ~100
-    #: m/s^3 of its own drivetrain, and the follower error that results
-    #: measures the unrealisable input rather than the controller under test.
-    #: The "brake" profile is deliberately exempt -- it exists to be a hard,
-    #: uncomfortable input.
     max_jerk: float = 1.0
 
     def validate(self, path: str = "leader") -> None:
@@ -1384,14 +1126,7 @@ class LeaderConfig:
 
 @dataclass(frozen=True, slots=True)
 class CutInConfig:
-    """A foreign vehicle merging into the platoon gap (Phase 5).
-
-    The intruder is a real spawned actor driven by an explicit trajectory, not
-    a synthetic radar return: a synthetic target would exercise the association
-    logic while bypassing the physics, so the follower's radar would see
-    something it could never actually collide with and the safety result would
-    be meaningless.
-    """
+    """A foreign vehicle merging into the platoon gap (Phase 5)."""
 
     enabled: bool = False
     blueprint: str = "vehicle.tesla.model3"
@@ -1477,46 +1212,24 @@ class CutInConfig:
 class ExperimentConfig:
     name: str = "phase0_foundation"
     description: str = ""
-    #: A LABEL, recorded in run metadata for grouping results. It selects no
-    #: behaviour whatsoever.
-    #:
-    #: Spelled out because the name invites the opposite assumption, and that
-    #: assumption was made: configs/scenarios/emergency_braking.yaml sets
-    #: `scenario: emergency_braking` and describes "a hard deceleration from
-    #: cruise", while leaving `leader.profile` at the inherited "constant" --
-    #: so its leader never brakes and the run measures steady cruise under a
-    #: file named for braking. The manoeuvre is chosen by `leader.profile`
-    #: ({constant, step, sine, brake, ramp}) and by `cutin.enabled`; nothing
-    #: reads this field.
+    #: A LABEL, recorded in run metadata for grouping results. It selects no behaviour
+    #: whatsoever.
     scenario: str = "steady_cruise"
     #: Repetitions with distinct derived seeds. Results are reported as
     #: mean +/- CI across repetitions, never as a single run.
     repetitions: int = 1
     tags: Tuple[str, ...] = ()
-    #: Speed below which comfort jerk is measured but not judged, m/s.
-    #:
-    #: Ride-comfort specifications describe vibration experienced at road speed
-    #: (ISO 2631 is defined for whole-body vibration in a moving vehicle). At
-    #: crawl speed the acceleration trace is dominated by discrete stopping
-    #: transients -- the brake taking hold, the vehicle settling -- which are
-    #: unavoidable and are not what the jerk KPI is about. Measured in the
-    #: emergency-braking scenario: p99 jerk is 0.67 m/s^3 in normal cruise and
-    #: 5.06 during the stop-and-crawl phase, on the same controller.
-    #:
-    #: Low-speed ticks are counted and reported separately, never discarded
-    #: silently. This is a uniform rule applied to every scenario, not a
-    #: scenario-specific exemption.
+    #: Speed below which comfort jerk is measured but not judged, m/s. Ride-comfort
+    #: specifications describe vibration experienced at road speed (ISO 2631 is defined
+    #: for whole-body vibration in a moving vehicle).
     comfort_min_speed_ms: float = 5.0
     #: Half-width of the platoon-stability band, metres. A follower is counted
     #: as "in formation" while its gap error stays inside +/- this value; the
     #: reported percentage is over the post-settling window.
     stability_band_m: float = 10.0
-    #: Seconds of simulation discarded before KPI accumulation begins.
-    #: The platoon spawns at a fixed gap that is generally not the policy's
-    #: desired gap at cruise, so the opening seconds are a deliberate
-    #: gap-closing manoeuvre. Including them would report a transient that the
-    #: experiment did not set out to measure. This is an analysis window, not
-    #: a filter: the telemetry still contains every tick.
+    #: Seconds of simulation discarded before KPI accumulation begins. The platoon
+    #: spawns at a fixed gap that is generally not the policy's desired gap at cruise,
+    #: so the opening seconds are a deliberate gap-closing manoeuvre.
     kpi_settle_s: float = 15.0
 
     def validate(self, path: str = "experiment") -> None:
@@ -1543,9 +1256,7 @@ class ExperimentConfig:
         )
 
 
-# --------------------------------------------------------------------------- #
 # Root
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class RootConfig:
     """Complete resolved configuration for one run."""
@@ -1740,18 +1451,9 @@ class RootConfig:
                 f"sensors.{'lidar' if using_lidar else 'radar'}.range_m",
             )
 
-        # The filter's assumed range noise should be within a factor of a few
-        # of the sensor's measured noise. Far below it and the filter trusts
-        # noise as signal; far above and it ignores good measurements and
-        # lags. Neither is fatal, so this is a bounded sanity check rather
-        # than an exact-match requirement.
-        #
-        # Radar's range_rate_std is checked against the sensor's own measured
-        # velocity noise; lidar has no such field, because it has no velocity
-        # field at all -- its range rate comes from differencing successive
-        # range measurements, which SensorStateEstimator derives its own
-        # measurement-noise figure for rather than reading one from the
-        # schema, so there is nothing to cross-check here for lidar.
+        # The filter's assumed range noise should be within a factor of a few of the
+        # sensor's measured noise. Far below it and the filter trusts noise as signal;
+        # far above and it ignores good measurements and lags.
         if (
             self.estimation.estimator in ("sensor", "fused")
             and self.estimation.perception_source == "radar"

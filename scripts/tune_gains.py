@@ -1,34 +1,5 @@
 #!/usr/bin/env python3
-"""Longitudinal gain sweep with explicit constraint screening.
-
-Tuning by eye on a single trace hides the trade-off that matters: raising the
-gains always reduces peak spacing error, and always raises jerk. A sweep that
-reports both, plus the disturbance attenuation between platoon positions,
-makes the operating point a defensible choice rather than a preference.
-
-Reported per gain set:
-
-  peak |gap error|   tracking performance under the disturbance
-  peak |jerk|        comfort KPI (project limit 1.0 m/s^3)
-  peak deceleration  actuator demand
-  attenuation        peak error of the last follower / the first. Below 1
-                     means the disturbance decays along the string. This is a
-                     coarse single-disturbance proxy; the authoritative
-                     string-stability measurement is the sinusoidal frequency
-                     response in Phase 6.
-  oscillation        mean crossings per 100 samples; high means hunting
-
-Gain sets violating a KPI are marked and excluded from the recommendation.
-
-IMPORTANT: run this against the CARLA build you will report results on. Gains
-fitted to one vehicle model do not transfer to another, and the offline model
-used by ``--offline`` is a stand-in, not CARLA.
-
-Usage:
-    python scripts/tune_gains.py --offline
-    python scripts/tune_gains.py --config configs/scenarios/phase1_leader_step.yaml
-    python scripts/tune_gains.py --kp 0.3 0.45 0.6 --kd 0.6 1.0 1.4
-"""
+"""Longitudinal gain sweep with explicit constraint screening."""
 
 from __future__ import annotations
 

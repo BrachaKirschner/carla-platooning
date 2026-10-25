@@ -1,21 +1,4 @@
-"""LiDAR sensor wrapper.
-
-Unlike radar, ``sensor.lidar.ray_cast`` reports position only: a raw point
-cloud with no velocity field. Two consequences follow, both handled in
-:mod:`platoon.estimation.association` rather than here:
-
-* range rate must be obtained by differencing the associated target's range
-  across consecutive frames, not read from the return;
-* clutter cannot be rejected by ground speed, since there is no speed to
-  read. Height above the road surface is the substitute discriminant: guard
-  rails and gantries sit outside the band a truck's rear face occupies.
-
-``raw_data`` is read as a flat ``float32`` buffer of ``(x, y, z, intensity)``
-quadruples via ``numpy.frombuffer``, matching CARLA's own documented layout.
-Converting per point through a Python object, as :class:`RadarDetection`
-does for radar, would make clustering a single frame -- tens of thousands of
-points at this sensor's default rate -- the dominant per-tick cost.
-"""
+"""LiDAR sensor wrapper."""
 
 from __future__ import annotations
 

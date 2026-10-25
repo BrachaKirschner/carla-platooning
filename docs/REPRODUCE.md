@@ -1,298 +1,203 @@
-# Reproducing These Results
+# Reproducing the Results
 
-One procedure, from a clean checkout to every number and figure in the reports.
+This guide separates offline experiments from live CARLA runs. The complete
+verification command uses the offline model and does not require CARLA.
 
-Everything below runs **without CARLA**, against an in-memory vehicle model, so
-the whole result set can be regenerated on any machine with Python and two
-libraries. Running against a real simulator is a separate, documented step
-(§5), and it is the only step that needs a GPU.
+## Environment
 
----
-
-## 1. Environment
-
-| | |
+| Component | Requirement |
 |---|---|
-| Python | 3.10 or later (developed and measured on 3.12.3) |
-| Required | `numpy >= 1.24`, `pyyaml >= 6.0` |
-| Figures only | `matplotlib >= 3.7` |
-| Live CARLA only | `carla == 0.9.15` client, matching simulator build |
+| Python | 3.10 or later |
+| required packages | `numpy >= 1.24`, `pyyaml >= 6.0` |
+| figures | `matplotlib >= 3.7` |
+| live simulation | CARLA client matching the server |
 
-The core rule, enforced since Phase 0 and checked in §3: **the simulation, the
-tests and the verification all run with numpy and pyyaml alone.** Nothing in
-`src/platoon/` imports pandas, scipy or matplotlib.
-
-### No installation is required
-
-Every script bootstraps `src/` onto `sys.path` itself, so a clean copy runs as
-it stands provided numpy and pyyaml are importable. Verified from an untouched
-extraction with nothing installed and no network: **342/342 tests and 33/35
-claims**, importing only `numpy` and `yaml`. The two open claims are the Phase 4
-string-stability checks in `scripts/verify_all.py`; see §7 below and
-`docs/REPORT.md` §7.1 for exactly what they measure and why they are left
-failing rather than relaxed.
+Create an environment and install the project:
 
 ```bash
-cd platoon
-python3 tests/run_tests.py      # works immediately
-python3 scripts/verify_all.py   # works immediately
+python -m venv .venv
 ```
-
-This matters for evaluation: a marker without network access, or without
-permission to install packages, can still reproduce every result.
-
-### Installing it as a package (optional)
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -e .                   # numpy + pyyaml
-pip install -e ".[analysis]"       # adds matplotlib for figures (optional)
+# Windows
+.venv\Scripts\activate
+
+# Linux
+source .venv/bin/activate
 ```
 
-Exact versions used to produce the reported numbers are recorded in every run's
-`metadata.json` under `environment.packages`, alongside the git commit and a
-`dirty` flag — so a result produced from an uncommitted tree is identifiable as
-such.
+```bash
+pip install -e .
+pip install -e ".[analysis]"   # optional
+```
 
----
+Installation is optional if NumPy and PyYAML are already available because the
+scripts add `src/` to `sys.path`.
 
-## 2. The one command
+## Complete offline verification
+
+Run:
 
 ```bash
 python scripts/verify_all.py
 ```
 
-Reproduces **35 quantitative claims** spanning all seven phases in about
-170–330 seconds (varies with system load): the test suite, Phase 0 determinism,
-actuator calibration, the Phase 1 gain sweep and string-stability baseline,
-Phase 2 estimator error and the clustering bias correction, Phase 3 channel
-calibration and degraded-mode recovery, the Phase 4 string-stability result,
-Phase 5 cut-in and emergency braking, and the Phase 6 statistics and ablations.
-**33 of the 35 currently pass.** The two open claims are both in the Phase 4
-string-stability block; `docs/REPORT.md` §7.1 explains exactly what they
-measure and why they are left failing rather than relaxed — it is not an
-unexamined regression.
+This runs the test suite and reproduces 35 quantitative claims from Phases 0-6.
+On the current baseline the expected totals are:
 
-Each claim prints `OK` or `FAIL` with the measured value beside it. A report
-whose numbers cannot be regenerated is an assertion, not a result — this is the
-command that makes the difference checkable.
+| Check | Expected |
+|---|---:|
+| automated tests | 373/373 |
+| verification claims | 35/35 |
 
----
+Runtime depends on the machine and is normally several minutes.
 
-## 3. Full regeneration
+The main individual commands are:
 
 ```bash
-python tests/run_tests.py                          # 342 tests,  ~60-70 s
-python scripts/verify_all.py                       # 35 claims (33 pass), ~170-330 s
-python scripts/make_figures.py                     # 5 figures,  ~8 min
-python scripts/run_ablations.py --offline \
-       --repetitions 5 --out results/ablations.json # 5 studies, ~15 min
+python tests/run_tests.py
+python scripts/run_phase0_smoke.py --offline
+python scripts/calibrate_throttle.py --offline
+python scripts/run_phase1.py --offline
+python scripts/run_phase2.py --offline
+python scripts/run_phase3.py --offline
+python scripts/run_phase4.py --offline
+python scripts/run_phase5.py --offline
+python scripts/run_ablations.py --offline --repetitions 5
+python scripts/make_figures.py
 ```
 
-Total wall clock is roughly 25 minutes on a modern laptop, single threaded.
-
-Individual experiments, to obtain a single result rather than the full set:
+Scenario examples:
 
 ```bash
-python scripts/validate_offline.py                                    # Phase 0 pipeline
-python scripts/run_phase1.py --offline                                # closed loop, ground truth
-python scripts/run_phase2.py --offline                                # radar-driven
-python scripts/run_phase3.py --offline                                # radar + V2V
-python scripts/run_phase3.py --offline --outage 40 70 \
-       --config configs/scenarios/phase3_v2v_loss.yaml                # link blackout
-python scripts/sweep_string_stability.py --offline                    # headline result
+python scripts/run_phase1.py --offline --config configs/scenarios/phase1_leader_step.yaml
+python scripts/run_phase1.py --offline --config configs/scenarios/brief_constant_distance_30m.yaml
+python scripts/run_phase3.py --offline --config configs/scenarios/phase3_v2v_loss.yaml --outage 40 55
 python scripts/run_phase5.py --offline --config configs/scenarios/phase5_cutin.yaml
 python scripts/run_phase5.py --offline --config configs/scenarios/phase5_emergency_brake.yaml
 ```
 
----
+## Expected offline measurements
 
-## 4. Determinism and seeds
+Small differences are possible for sampled quantities, but the current baseline
+is approximately:
 
-Every stochastic element derives from **one master seed**
-(`seed.master_seed`, default 42): sensor noise, V2V latency and packet loss,
-and CARLA's TrafficManager. Component seeds are derived by hashing the
-component name with BLAKE2b — not Python's `hash()`, which is salted per
-process and would silently break reproducibility between runs.
+| Measurement | Expected result |
+|---|---:|
+| actuator calibration improvement | 129.4 times lower prediction error |
+| worst radar gap RMSE | 0.0115 m |
+| V2V message age | 50-150 ms, mean about 100 ms |
+| ACC worst pairwise string gain | 1.074 |
+| CACC worst pairwise string gain | 0.993 |
+| CACC worst comfort jerk | 0.71 m/s³ |
+| constant-distance safety interventions | about 310 per run |
+| ACC to CACC peak gap error | 2.65 m to 0.63 m |
 
-Consequences worth knowing:
+The Phase 4 result applies to the controlled offline experiment described in
+[REPORT.md](REPORT.md), not to the invalid Town04 live frequency-response run.
 
-* **The same config and seed reproduce a run bit-for-bit**, including within a
-  single process. This is asserted by tests at every phase; it was broken twice
-  during development (Phase 2 §3.3, Phase 6 §3.1) and both regressions are now
-  covered.
-* **Repetition *r* of every experimental condition uses the same derived
-  seed**, which is what makes the Phase 6 ablations *paired* and lets 5
-  repetitions resolve effects that would otherwise need many more.
-* **A config's SHA-256 hash names its run directory**, so two runs with the
-  same hash provably used identical parameters.
+## Seeds and saved output
 
-To re-run a specific archived result, its `config.yaml` is written into the run
-directory; reloading it reproduces the run exactly.
+All random components use seeds derived from `seeds.master` and a stable
+component name. Repetition `r` uses the same derived seed for every condition
+in a paired comparison.
 
----
+Each run directory contains:
 
-## 5. Running against real CARLA
-
-Everything above uses an in-memory stand-in. Against a live simulator:
-
-```bash
-./CarlaUE4.sh                        # add -RenderOffScreen for headless
-pip install carla==0.9.15            # must match the simulator build
-
-# 0. FIRST: check the map's lane graph can hold the platoon.
-python scripts/diagnose_spawn.py            # measure the configured spawn point
-python scripts/diagnose_spawn.py --scan     # rank every spawn point on the map
-
-python scripts/run_phase0_smoke.py   # connection, determinism, spawning, teardown
+```text
+config.yaml     resolved configuration
+metadata.json   versions, commit, seeds, termination, and KPI summary
+telemetry.csv   per-tick vehicle data
+events.jsonl    mode changes, outages, and safety events
+run.log         diagnostic log
 ```
 
-**`run_phase0_smoke.py` runs no platooning logic.** It validates the
-infrastructure only: connection, determinism, spawning, telemetry and teardown.
-The leader is given a constant throttle with no steering and the followers get
-no commands, so the leader drives straight off the road and the followers do not
-move. That is the expected Phase 0 result.
+The configuration hash in the directory name identifies the resolved parameter
+set. Use the saved `config.yaml` when reproducing one archived run.
 
-For autonomous platooning behaviour, run the phase that implements it:
+## Live CARLA runs
+
+Start CARLA first. Use a Python client with the same major and minor version as
+the server.
+
+Check the map and infrastructure before running a scenario:
 
 ```bash
-python scripts/run_phase1.py    # closed-loop gap control and path tracking
-python scripts/run_phase3.py    # with radar perception and V2V fusion
-python scripts/run_phase4.py    # ACC vs CACC, the headline result
-python scripts/run_phase5.py    # with the tactical behaviour FSM
+python scripts/diagnose_spawn.py --scan
+python scripts/run_phase0_smoke.py
 ```
 
-`docs/development/WHAT_TO_EXPECT.md` describes what each of these should look like in the
-CARLA window, and which observations indicate a genuine fault.
+The default `platoon.spawn_point_index: -1` searches for a lane section with
+enough space behind the leader for spawning and enough usable road ahead for the
+scenario. A manually selected spawn point may be suitable for placement but too
+short for a full run.
 
-**Spawn point selection is now automatic.** `platoon.spawn_point_index: -1`
-(the default) makes the factory measure the map and pick the straightest
-junction-free stretch long enough for the platoon. No configuration is normally required. `diagnose_spawn.py` remains available to inspect the
-measurements or to choose a point deliberately.
-
-**Step 0 is required to pin a spawn point or to investigate a spawn failure.** Followers are placed by walking backwards
-along the OpenDRIVE lane graph, and that graph differs between CARLA builds and
-maps. On 0.9.16 / Town04 at `spawn_point_index: 0`, `waypoint.previous()`
-returned a waypoint at the *same* position, so the walk consumed its distance
-budget without moving and every follower was placed on top of the leader.
-
-The factory now measures achieved displacement and refuses to continue, but it
-cannot invent lane that is not there. `--scan` reports which spawn points have
-enough continuous lane and prints the `platoon.spawn_point_index` to use:
+Run the live acceptance scenarios:
 
 ```bash
-python scripts/run_phase0_smoke.py --set platoon.spawn_point_index=<N>
+python scripts/diagnose_full.py
+python scripts/run_phase3.py
+python scripts/run_phase5.py
+python scripts/run_phase5.py --config configs/scenarios/phase5_cutin.yaml
+python scripts/run_phase5.py --config configs/scenarios/phase5_emergency_brake.yaml
 ```
 
-**Three calibrations must be redone before any result is reported.** The
-shipped values describe the offline stand-in, not CARLA, and they do not
-transfer:
+Run the ACC/CACC comparison with:
 
 ```bash
-# 1. actuator model - throttle/brake to acceleration (name it after the
-#    vehicle blueprint actually in use; the default is carlacola)
+python scripts/run_phase4.py
+```
+
+A Phase 4 result is reportable only when every frequency passes the input-gain
+and saturation checks printed by the script. Town04 did not meet those
+conditions in the recorded live run.
+
+For another CARLA build or vehicle, repeat the actuator calibration:
+
+```bash
 python scripts/calibrate_throttle.py --out calibration/carlacola.json
-
-# 2. longitudinal gains, against the calibrated model
-python scripts/tune_gains.py \
-       --set control.mapper.calibration_path=calibration/carlacola.json
-
-# 3. radar noise - measure and set sensors.radar.range_noise_std
-#    It drives the clustering bias correction; a wrong value makes the bias
-#    worse than leaving it uncorrected (PHASE2 §3.2).
+python scripts/tune_gains.py --set control.mapper.calibration_path=calibration/carlacola.json
 ```
 
-Then re-run the experiments in §3 without `--offline`.
+Set `control.mapper.calibration_path` only if the calibration reports improved
+held-out error. The radar noise parameters should also be measured again because
+they affect the cluster bias correction and Kalman filter.
 
----
+## Diagnosing a failed live run
 
-## 6. What each artefact contains
+Use:
 
-Every run writes a self-describing directory:
-
-```
-runs/20260728-143012_phase4_string_stability_a1b2c3d4/
-  config.yaml     fully resolved configuration; reloading it reproduces the run
-  metadata.json   versions, git commit + dirty flag, seeds, spawn geometry,
-                  per-tick profiling, KPI summary, termination reason
-  telemetry.csv   per-tick, per-vehicle time series (69 columns, fixed schema)
-  events.jsonl    discrete events: mode changes, V2V loss, safety interventions
-  run.log         full-verbosity diagnostic log
+```bash
+python scripts/diagnose_run.py
+python scripts/diagnose_full.py
 ```
 
-The telemetry schema has been fixed since Phase 0 and is identical across all
-phases, so logs from any phase load with the same analysis code.
+`diagnose_run.py` examines saved telemetry. `diagnose_full.py` checks world
+stepping, leader motion, gap measurement, setpoint, control output, actuation,
+lateral tracking, and safety intervention in causal order.
 
-`runs/` is git-ignored: artefacts are regenerated, never committed. Figures in
-`docs/figures/` **are** committed, because they are report content — and they
-are regenerated by `scripts/make_figures.py` from the archived data, never
-drawn by hand.
+Common problems:
 
----
+- **CARLA cannot be imported:** install the client matching the server, or add
+  `--offline`.
+- **Connection hangs or frames skip:** close other CARLA clients and restart the
+  server. Only one client should tick a synchronous world.
+- **Spawn is occupied:** restart CARLA or keep `carla.reload_map: true`.
+- **Lane walk or bend error:** use `diagnose_spawn.py --scan` or return to
+  automatic spawn selection.
+- **Phase 0 reports a low-throttle stall:** restart CARLA. This hardware-specific
+  server state was observed during testing, and continuing would invalidate the
+  experiment.
+- **Figures cannot import Matplotlib:** install `.[analysis]`.
 
-## 7. Expected results
+## Recorded live baseline
 
-If the procedure in §3 does not produce approximately these, something is
-wrong. Values are from the offline model; magnitudes will differ against real
-CARLA, but the *orderings* should not.
+The current live acceptance artifacts are listed in
+[REPORT.md](REPORT.md#56-live-carla-acceptance-results). They were produced with
+CARLA 0.9.16 on Town04. Phase 0, Phase 1 steady cruise, Phase 3 steady cruise,
+cut-in, emergency braking, and the normal Phase 5 FSM scenario pass their
+criteria.
 
-| result | expected | source |
-|---|---|---|
-| test suite | 342/342 pass | `tests/run_tests.py` |
-| verification | 33/35 claims (2 open, not silently relaxed) | `scripts/verify_all.py` |
-| throttle calibration | ~70x lower prediction error than defaults | PHASE1 §4.1 |
-| gap estimate RMS | ~0.025 m vs 0.30 m criterion | PHASE2 §4.1 |
-| V2V message age | 50–150 ms, mean ~100 ms | PHASE3 §2.2 |
-| string stability, ACC | string-wide gain **1.26** — unstable; worst pairwise gain does not clear 1.0 on this fixture (understood cause) | REPORT.md §7.1 |
-| string stability, CACC | string-wide gain **0.69** — stable; worst pairwise gain does not clear 1.0 on this fixture (understood cause) | REPORT.md §7.1 |
-| cut-in detection | ≤ 0.50 s after lane entry | PHASE5 §2.2 |
-| braking reaction | 100–200 ms vs 300 ms KPI | PHASE5 §2.3 |
-| constant-distance spacing | ~310 safety interventions per run | PHASE6 §4.3 |
-| CACC vs ACC peak error | 2.65 m → 0.63 m | PHASE6 §4.2 |
-
-Small variations are expected where a result depends on sampled noise; the
-confidence intervals in the Phase 6 report indicate how much.
-
----
-
-## 8. Troubleshooting
-
-**`CarlaUnavailableError`** — the `carla` module is not importable. Either add
-`--offline` (every command in §3 supports it), or install the client matching the
-simulator build.
-
-**A live run hangs on connect** — a previous client may have left the server in
-synchronous mode. `WorldManager` restores settings on exception and on Ctrl-C,
-but a hard kill can still leave it; restart the simulator.
-
-**`DeterminismError: frame discontinuity`** — another client is ticking the same
-server. Close it. This is a hard failure by design: a skipped frame invalidates
-every time-derived metric.
-
-**Spawn failure, "point is occupied"** — leaked actors from a crashed run. Set
-`carla.reload_map: true` (the default) or restart the simulator.
-
-**`SpawnError: ... overlaps ... (gap = minus one vehicle length)`** — the lane
-walk did not move; the vehicles are at the same point. Run
-`python scripts/diagnose_spawn.py --scan` and set `platoon.spawn_point_index`
-to a spawn point with enough continuous lane. See §5.
-
-**`SpawnError: the lane graph stopped advancing`** — the same cause, caught
-earlier. Same remedy.
-
-**`SpawnError: the lane turns N degrees within the ... m the platoon occupies`**
-— the chosen spawn point puts the platoon around a bend or through a junction.
-Spacing is measured bumper-to-bumper along the follower's heading, so on a bend
-the achieved gap is far smaller than configured. Measured on Town04 spawn point
-0, whose lane turns ~130 degrees through a junction: follower 1 was placed
-28.47 m along the lane and measured a 3.46 m gap, while follower 2 -- on the
-straight section -- measured exactly 20.00 m. Run
-`python scripts/diagnose_spawn.py --scan` and use a recommended index.
-
-**`PermissionError: [WinError 32]` on Windows** — fixed in the final release
-(a log file handle was held open past teardown); it indicates an earlier
-release of the package.
-
-**Figures fail with an import error** — `pip install -e ".[analysis]"`.
-matplotlib is deliberately optional.
+The archived live Phase 4 runs fail the experiment's validity checks because of
+route disturbances and actuator saturation. They should not be quoted as valid
+string-stability measurements.

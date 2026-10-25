@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""Analyse an archived run and locate the FIRST thing that went wrong.
-
-Written because the author cannot run CARLA. Every previous attempt to explain a
-live failure was inference from a console summary, and inference was repeatedly
-wrong. This reads the per-tick telemetry the run already wrote and reports the
-facts: where each vehicle went, what it was commanded to do, and the earliest
-tick at which the run departed from intended behaviour.
-
-The output is deliberately compact enough to paste back in full.
-
-Usage:
-    python scripts/diagnose_run.py                 # newest run in runs/
-    python scripts/diagnose_run.py runs/<dir>
-"""
+"""Analyse an archived run and locate the FIRST thing that went wrong."""
 
 from __future__ import annotations
 
@@ -104,7 +91,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     grouped = _by_vehicle(rows)
 
-    # -- 1. did each vehicle move at all? ----------------------------------- #
+    # 1. did each vehicle move at all?
     print(f"{BOLD}1. did each vehicle move?{RESET}\n")
     print(f"{DIM}  {'idx':>3s} {'rows':>5s} {'start x,y':>18s} {'end x,y':>18s} "
           f"{'dist':>8s} {'max spd':>8s} {'max thr':>7s}{RESET}")
@@ -134,7 +121,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"  {DIM}A follower that does not move received no throttle, or its "
               f"controller\n  produced none. Check 'max thr' above.{RESET}")
 
-    # -- 2. the leader's path ------------------------------------------------ #
+    # 2. the leader's path
     print(f"\n{BOLD}2. the leader's trajectory and steering{RESET}\n")
     leader = grouped.get("0", [])
     if leader:
@@ -178,7 +165,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"\n  {YELLOW}path unavailable on {unavailable} ticks: the lane "
                   f"query failed{RESET}")
 
-    # -- 2b. followers: why is the gap wrong? -------------------------------- #
+    # 2b. followers: why is the gap wrong?
     print(f"\n{BOLD}3. follower gap and speed tracking{RESET}\n")
     for index in sorted(k for k in grouped if k not in ("0", "?")):
         series = [r for r in grouped[index]
@@ -225,7 +212,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                       f"throttle: it is being held back (governor or "
                       f"speed cap).{RESET}")
 
-    # -- 3. the first departure from intent --------------------------------- #
+    # 3. the first departure from intent
     print(f"\n{BOLD}4. earliest fault{RESET}\n")
     findings = []
     for index in sorted(grouped):

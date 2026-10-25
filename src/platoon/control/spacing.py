@@ -1,20 +1,4 @@
-"""Spacing policies: the map from ego speed to desired gap.
-
-Kept separate from the controller because the two answer different questions.
-The **policy** determines whether the platoon is string stable at all; the
-**controller** determines how well it tracks whatever the policy asks for.
-Phase 6 ablates them independently, and conflating them would make that
-impossible.
-
-The distinction is not academic. With a constant-distance policy the spacing
-error transfer function between consecutive vehicles has magnitude >= 1 at low
-frequency for any linear controller using only local measurements: a
-disturbance is amplified down the string until the tail vehicle collides. A
-constant *time headway* policy adds the ``h * v_ego`` term, which introduces
-exactly the phase lead needed to push that magnitude below 1 for a sufficiently
-large ``h``. This module implements both so the claim can be demonstrated
-rather than asserted.
-"""
+"""Spacing policies: the map from ego speed to desired gap."""
 
 from __future__ import annotations
 

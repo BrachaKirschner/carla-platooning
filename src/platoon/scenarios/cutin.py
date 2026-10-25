@@ -1,27 +1,4 @@
-"""Cut-in scenario: a foreign vehicle takes the gap.
-
-The manoeuvre that breaks the assumption every previous phase relied on. Phases
-1-4 all assumed the vehicle ahead is *the* predecessor: a known platoon member,
-transmitting its acceleration, matched in physics, and cooperating. A cut-in
-violates all four at once.
-
-What makes it hard is not detecting a new object — radar sees it immediately.
-It is that three subsystems must agree about *which* vehicle is now ahead:
-
-* the **associator** must re-target, and its track-continuity stage will
-  correctly see the intruder as a new track rather than a discontinuity in the
-  old one (which is why continuity was built in Phase 2);
-* the **fusion layer** will find the V2V predecessor id no longer matching the
-  radar target, which is exactly what the cross-check residual added in Phase 3
-  detects;
-* the **FSM** must open a gap it did not plan for, against a vehicle whose
-  behaviour is entirely unknown.
-
-The intruder is a real spawned actor, not a synthetic radar return. A synthetic
-target would exercise the association logic while bypassing the physics — the
-follower's radar would see something its controller could never actually
-collide with, and the safety result would be meaningless.
-"""
+"""Cut-in scenario: a foreign vehicle takes the gap."""
 
 from __future__ import annotations
 
@@ -102,8 +79,68 @@ class CutInScenario:
         self._state = CutInState()
         self._start_time: Optional[float] = None
         self._lateral = config.lane_offset_m
+        self._merge_start_lateral: Optional[float] = None
 
-    # -- lifecycle ----------------------------------------------------------- #
+    def _adjacent_lane_transform(self, ahead: float, carla: Any) -> Optional[Any]:
+        """Return a spawn pose on a real, same-direction adjacent lane."""
+        road_map = self._world.get_map()
+        follower_tf = self._follower.actor.get_transform()
+        try:
+            base = road_map.get_waypoint(
+                follower_tf.location,
+                project_to_road=True,
+                lane_type=carla.LaneType.Driving,
+            )
+        except (AttributeError, TypeError):
+            return None
+        if not hasattr(base, "get_left_lane"):
+            return None
+
+        candidates = []
+        for getter_name in ("get_left_lane", "get_right_lane"):
+            getter = getattr(base, getter_name, None)
+            lane = getter() if getter is not None else None
+            if lane is None or lane.lane_type != carla.LaneType.Driving:
+                continue
+            heading_delta = abs(normalise_angle(math.radians(
+                lane.transform.rotation.yaw - follower_tf.rotation.yaw
+            )))
+            if heading_delta > math.radians(45.0):
+                continue
+            candidates.append((heading_delta, lane))
+        if not candidates:
+            raise RuntimeError(
+                "cut-in scenario requires a same-direction adjacent driving "
+                "lane at the event location"
+            )
+
+        _, lane = min(candidates, key=lambda item: item[0])
+        dx = lane.transform.location.x - follower_tf.location.x
+        dy = lane.transform.location.y - follower_tf.location.y
+        yaw = math.radians(follower_tf.rotation.yaw)
+        signed_offset = -dx * math.sin(yaw) + dy * math.cos(yaw)
+        self._lateral = signed_offset
+
+        continuations = lane.next(ahead)
+        if continuations:
+            lane = min(
+                continuations,
+                key=lambda wp: abs(normalise_angle(math.radians(
+                    wp.transform.rotation.yaw - follower_tf.rotation.yaw
+                ))),
+            )
+        transform = lane.transform
+        transform.location.z += 0.3
+        _log.info(
+            "selected adjacent driving lane road=%s lane=%s offset=%.2f m "
+            "spawn=(%.1f, %.1f) yaw=%.1f deg",
+            lane.road_id, lane.lane_id, signed_offset,
+            transform.location.x, transform.location.y,
+            transform.rotation.yaw,
+        )
+        return transform
+
+    # lifecycle
     def _spawn(self, now: float) -> None:
         """Place the intruder in the adjacent lane, alongside the gap."""
         from platoon.core.enums import PlatoonRole
@@ -137,16 +174,18 @@ class CutInScenario:
             self._follower.extent_x
             + self._cfg.gap_fraction * current_gap
         )
-        transform = carla.Transform(
-            carla.Location(
-                x=follower_tf.location.x + ahead * math.cos(yaw)
-                - self._lateral * math.sin(yaw),
-                y=follower_tf.location.y + ahead * math.sin(yaw)
-                + self._lateral * math.cos(yaw),
-                z=follower_tf.location.z + 0.3,
-            ),
-            follower_tf.rotation,
-        )
+        transform = self._adjacent_lane_transform(ahead, carla)
+        if transform is None:
+            transform = carla.Transform(
+                carla.Location(
+                    x=follower_tf.location.x + ahead * math.cos(yaw)
+                    - self._lateral * math.sin(yaw),
+                    y=follower_tf.location.y + ahead * math.sin(yaw)
+                    + self._lateral * math.cos(yaw),
+                    z=follower_tf.location.z + 0.3,
+                ),
+                follower_tf.rotation,
+            )
 
         actor = self._world.try_spawn_actor(blueprint, transform)
         if actor is None:
@@ -157,9 +196,30 @@ class CutInScenario:
             actor=actor, role=PlatoonRole.TRAFFIC, platoon_index=-1,
             platoon_id=0, name="cutin",
         )
+        # CARLA may return the previous snapshot's default transform during
+        # the same frame in which an actor is spawned.  Use the authoritative
+        # transform passed to ``try_spawn_actor`` for geometry and initial
+        # velocity; reading actor.get_transform() here once launched the car
+        # along world +x instead of along its lane and caused an immediate
+        # side impact with the target follower.
+        dx = transform.location.x - follower_tf.location.x
+        dy = transform.location.y - follower_tf.location.y
+        longitudinal = dx * math.cos(yaw) + dy * math.sin(yaw)
+        lateral = -dx * math.sin(yaw) + dy * math.cos(yaw)
+        _log.info(
+            "cut-in spawn clearance: longitudinal=%.2f m lateral=%.2f m, "
+            "centre distance=%.2f m, bumper distance=%.2f m",
+            longitudinal, lateral, math.hypot(dx, dy),
+            math.hypot(dx, dy) - self._follower.extent_x - self._vehicle.extent_x,
+        )
         # Matched to the platoon's speed so the manoeuvre is a merge, not a
         # closing overtake.
-        self._vehicle.set_target_velocity(self._follower.speed)
+        spawn_heading = math.radians(transform.rotation.yaw)
+        actor.set_target_velocity(carla.Vector3D(
+            x=self._follower.speed * math.cos(spawn_heading),
+            y=self._follower.speed * math.sin(spawn_heading),
+            z=0.0,
+        ))
         from platoon.control.mapper import ControlMapper
 
         self._mapper = ControlMapper(self._cfg_mapper)
@@ -197,10 +257,10 @@ class CutInScenario:
         self._merge(now, elapsed - merge_at)
         return self._state
 
-    # -- motion -------------------------------------------------------------- #
+    # motion
     def _hold_lane(self, now: float) -> None:
         """Track the platoon's speed in the adjacent lane."""
-        self._drive(target_lateral=self._cfg.lane_offset_m)
+        self._drive(target_lateral=self._lateral)
 
     def _merge(self, now: float, since_merge: float) -> None:
         """Move laterally into the platoon's lane over the merge duration."""
@@ -209,7 +269,11 @@ class CutInScenario:
         # step in lateral velocity at both ends, which no vehicle executes and
         # which would make the radar's azimuth trace unrepresentative.
         eased = fraction * fraction * (3.0 - 2.0 * fraction)
-        self._lateral = self._cfg.lane_offset_m * (1.0 - eased)
+        # Preserve the side selected from CARLA's lane topology.  The adjacent
+        # lane may lie on either side of the platoon.
+        if self._merge_start_lateral is None:
+            self._merge_start_lateral = self._lateral
+        self._lateral = self._merge_start_lateral * (1.0 - eased)
         self._state.lateral_offset = self._lateral
         if (
             self._state.entered_lane is None
@@ -268,7 +332,7 @@ class CutInScenario:
             self._mapper.to_command(desired_accel, steer, state, 0.05)
         )
 
-    # -- accessors ----------------------------------------------------------- #
+    # accessors
     @property
     def vehicle(self) -> Optional[Vehicle]:
         return self._vehicle

@@ -1,19 +1,4 @@
-"""Diagnostic logging (distinct from telemetry).
-
-Two channels are deliberately kept apart:
-
-* **Telemetry** -- dense, schema-fixed, machine-read time series for the KPIs.
-* **Diagnostics** -- sparse human-readable narration of what the system is
-  doing, handled here.
-
-Mixing them is the usual mistake: it produces logs too verbose to read and
-telemetry too irregular to parse.
-
-The formatter injects the current *simulation* time alongside wall-clock time.
-When something goes wrong at t=42.35 s in the sim, that is the number needed
-to find the corresponding telemetry row -- wall-clock time is unusable for
-that because synchronous mode decouples the two.
-"""
+"""Diagnostic logging (distinct from telemetry)."""
 
 from __future__ import annotations
 
@@ -130,20 +115,7 @@ def setup_logging(
 
 
 def close_log_file() -> int:
-    """Detach and close any file handlers on the project logger.
-
-    Must be called when a run ends. Until it is, the handler holds ``run.log``
-    open, and on Windows an open file cannot be deleted -- so a caller that
-    writes its run into a temporary directory (which every integration test
-    does) fails at cleanup with ``PermissionError: [WinError 32]``.
-
-    POSIX allows unlinking an open file, which is why this went unnoticed:
-    every test passed on Linux and 35 of them failed on Windows. The handler
-    was also being closed only by the *next* ``setup_logging`` call, so the
-    last run of any process leaked it regardless of platform.
-
-    Returns the number of handlers closed.
-    """
+    """Detach and close any file handlers on the project logger."""
     logger = logging.getLogger(_LOGGER_ROOT)
     closed = 0
     for handler in list(logger.handlers):

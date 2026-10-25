@@ -1,10 +1,4 @@
-"""Exception hierarchy.
-
-A typed hierarchy lets the experiment runner (Phase 6) distinguish an
-infrastructure failure that should abort the whole sweep (no CARLA server)
-from a per-run failure that should be recorded and skipped (spawn collision),
-so a 200-run batch is not lost to one bad seed.
-"""
+"""Exception hierarchy."""
 
 from __future__ import annotations
 
@@ -29,9 +23,7 @@ class PlatoonError(Exception):
     """Base class for every error raised by this project."""
 
 
-# --------------------------------------------------------------------------- #
 # Configuration
-# --------------------------------------------------------------------------- #
 class ConfigError(PlatoonError):
     """Configuration could not be loaded."""
 
@@ -44,9 +36,7 @@ class ConfigValidationError(ConfigError):
         super().__init__(f"[{path}] {message}" if path else message)
 
 
-# --------------------------------------------------------------------------- #
 # Simulation / CARLA
-# --------------------------------------------------------------------------- #
 class SimulationError(PlatoonError):
     """Base class for simulation-layer failures."""
 
@@ -81,22 +71,9 @@ class DeterminismError(SimulationError):
     """
 
 
-# --------------------------------------------------------------------------- #
 # Vehicles
-# --------------------------------------------------------------------------- #
 class RunAbortedError(SimulationError):
-    """The run cannot produce meaningful data and was stopped early.
-
-    Raised when the platoon has left the regime the experiment is measuring --
-    the clearest case being a leader that has crashed and stopped while still
-    commanded to cruise. Continuing produces telemetry that looks like control
-    data but is not: a live run on Town04 carried on for 52 seconds after the
-    leader hit a barrier, and reported the resulting impact impulses as peak
-    deceleration of 2072 m/s^2 and thousands of governor interventions.
-
-    Failing fast with a diagnosis is more useful than a full-length log of a
-    stationary vehicle.
-    """
+    """The run cannot produce meaningful data and was stopped early."""
 
 
 class VehicleError(SimulationError):
@@ -111,8 +88,6 @@ class SpawnError(VehicleError):
     """An actor could not be spawned (occupied point, invalid transform)."""
 
 
-# --------------------------------------------------------------------------- #
 # Telemetry
-# --------------------------------------------------------------------------- #
 class TelemetryError(PlatoonError):
     """Logging or run-artefact failure."""

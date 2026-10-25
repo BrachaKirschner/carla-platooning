@@ -1,21 +1,4 @@
-"""Scripted leader speed profiles.
-
-The leader is deliberately **not** driven by CARLA's TrafficManager. Repeated
-experiments need a leader whose velocity trajectory is bit-identical across
-repetitions and across experimental conditions; the TrafficManager offers no
-such guarantee, and any variation in the leader's motion would appear in the
-results as if it were a property of the follower's controller.
-
-Each profile is an explicit function of simulation time, so the leader's
-trajectory is reproducible by construction and describable in one line in the
-report.
-
-``sine`` is the one that matters most. String stability is measured by exciting
-the leader sinusoidally and comparing the amplitude of the resulting spacing
-error at successive platoon positions; a gain below 1 means disturbances decay
-down the string. That experiment is the centrepiece of Phase 6, and this is the
-input that drives it.
-"""
+"""Scripted leader speed profiles."""
 
 from __future__ import annotations
 
@@ -79,26 +62,21 @@ class LeaderProfile:
         raise ValueError(f"unknown leader profile {profile!r}")
 
     def target_accel(self, sim_time: float) -> Optional[float]:
-        """Directly commanded acceleration, or ``None`` to use the speed loop.
-
-        Only the ``brake`` profile commands acceleration directly. A
-        proportional speed controller tracking a ramp of rate ``r`` carries a
-        steady-state error of ``r / kp`` -- at 4 m/s^2 and kp=0.6 that is
-        6.7 m/s, so the leader delivered almost no deceleration for the first
-        second and never reached the commanded rate. An emergency-braking
-        scenario whose leader does not actually brake at the configured rate is
-        measuring the leader's tracking lag, not the platoon's response.
-
-        The other profiles are speed *setpoints* by nature and are correctly
-        realised through the speed loop.
-        """
-        if self._cfg.profile != "brake":
-            return None
+        """Directly commanded acceleration, or ``None`` to use the speed loop."""
         t = sim_time - self._start
-        if t < self._cfg.event_time_s:
-            return None
-        if t < self._cfg.event_time_s + self._cfg.brake_duration_s:
-            return -self._cfg.brake_decel
+        if self._cfg.profile == "sine":
+            if t < self._cfg.event_time_s:
+                return None
+            phase = 2.0 * math.pi * (
+                t - self._cfg.event_time_s
+            ) / self._cfg.sine_period_s
+            omega = 2.0 * math.pi / self._cfg.sine_period_s
+            return self._amplitude * omega * math.cos(phase)
+        if self._cfg.profile == "brake":
+            if t < self._cfg.event_time_s:
+                return None
+            if t < self._cfg.event_time_s + self._cfg.brake_duration_s:
+                return -self._cfg.brake_decel
         return None
 
     def is_braking(self, sim_time: float) -> bool:

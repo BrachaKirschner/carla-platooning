@@ -1,24 +1,4 @@
-"""Single point of access to the ``carla`` Python module.
-
-Every other module in the project obtains CARLA types through
-:func:`get_carla` rather than by importing ``carla`` directly. Three reasons,
-all of which matter for a graded research artefact:
-
-1. **The codebase imports without CARLA installed.** The CARLA egg is a heavy,
-   version-pinned, platform-specific dependency. Marking every import site
-   with a hard ``import carla`` would make the config system, telemetry and
-   geometry untestable on any machine without a simulator.
-2. **A fake can be injected.** :func:`set_carla_module` lets the test suite
-   substitute an in-memory stand-in implementing the subset of the API the
-   project uses, so the full simulation loop -- ticking, spawning, teardown,
-   determinism checks -- is validated in CI with no server running.
-3. **One clear error message.** A missing module produces a specific,
-   actionable ``CarlaUnavailableError`` instead of a bare ``ImportError``
-   somewhere deep in the call stack.
-
-This is dependency inversion applied to a third-party library, and it costs
-one indirection per call site.
-"""
+"""Single point of access to the ``carla`` Python module."""
 
 from __future__ import annotations
 

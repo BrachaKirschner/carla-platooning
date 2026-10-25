@@ -1,32 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 6: the ablation study.
-
-Every phase of this project retained at least one component *specifically* as a
-control condition — the ground-truth estimator, the fixed-mode planner, the
-pass-through governor, the constant-distance spacing policy, the PID
-controller. None was a development shortcut; each exists so that the
-contribution of the thing that replaced it can be measured rather than
-asserted. This script is where that debt is collected.
-
-Five ablations, each isolating one component by reverting exactly one axis:
-
-* **perception** — ground truth vs radar vs radar+V2V
-* **feedforward** — the CACC term at 0 (i.e. ACC) vs its design value
-* **spacing policy** — constant time headway vs the string-unstable constant
-  distance baseline
-* **planner** — fixed-mode vs the tactical FSM
-* **governor** — pass-through vs the TTC monitor
-
-Each condition is run over seeded repetitions, and conditions share seeds so
-the comparison is paired: the same leader profile, sensor noise and channel
-losses in both arms. Results are reported as mean ± 95% CI with an effect size,
-never as a single number.
-
-Usage:
-    python scripts/run_ablations.py --offline
-    python scripts/run_ablations.py --offline --repetitions 5
-    python scripts/run_ablations.py --offline --study feedforward --out results.json
-"""
+"""Phase 6: the ablation study."""
 
 from __future__ import annotations
 
@@ -60,13 +33,10 @@ _LOWER_IS_BETTER = {
     "peak_decel", "gap_estimate_rms",
 }
 
-#: Metrics reported without a better/worse verdict, because their direction is
-#: not interpretable in isolation. ``safety_interventions`` is the clearest
-#: case: in the governor ablation it is the *treatment*, not an outcome, and
-#: calling more interventions "worse" would read the experiment backwards. In
-#: the spacing ablation the same number is a damning outcome. The direction
-#: depends on the study, so the script reports the value and leaves the reading
-#: to the analyst.
+#: Metrics reported without a better/worse verdict, because their direction is not
+#: interpretable in isolation. ``safety_interventions`` is the clearest case: in the
+#: governor ablation it is the *treatment*, not an outcome, and calling more
+#: interventions "worse" would read the experiment backwards.
 _DESCRIPTIVE = {"safety_interventions", "min_gap"}
 
 #: The ablations. Each reverts exactly ONE axis, so the difference is
@@ -161,7 +131,7 @@ def _execute(manager: ConfigManager, repetition: int) -> Dict[str, float]:
         suites = {
             v.id: attach_sensors(sim.world, sim._registry, v, config.sensors,
                                     noise_seed=sim.seeds.seed_for('radar_noise'))
-            for v in sim.vehicles[1:]
+            for v in sim.vehicles
         }
         sim.tick()
         pipeline = PlatoonPipeline(

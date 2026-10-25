@@ -1,26 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate every figure in the reports from archived run artefacts.
-
-No figure in this project is drawn by hand or exported from a notebook. Each is
-produced here from a run's telemetry CSV or a sweep's JSON output, so a figure
-can always be traced back to the data that produced it and regenerated after a
-code change.
-
-The script runs the experiments it needs if their artefacts are absent, so a
-clean checkout can produce the full figure set with one command. Existing
-artefacts are reused, so regenerating after an edit is fast.
-
-matplotlib is an **optional** dependency (``pip install -e ".[analysis]"``). The
-project's core rule — that everything imports and tests with numpy and pyyaml
-alone — is preserved: this is the only module that needs it, it is a script
-rather than library code, and it fails with an actionable message rather than
-an ImportError traceback.
-
-Usage:
-    python scripts/make_figures.py --offline
-    python scripts/make_figures.py --offline --out docs/figures
-    python scripts/make_figures.py --offline --force     # ignore cached artefacts
-"""
+"""Regenerate every figure in the reports from archived run artefacts."""
 
 from __future__ import annotations
 
@@ -109,20 +88,18 @@ def _series(rows: Sequence[dict], index: str, column: str) -> Tuple[List[float],
     return times, values
 
 
-# --------------------------------------------------------------------------- #
 # Figures
-# --------------------------------------------------------------------------- #
 def figure_string_stability(plt, out: Path, force: bool) -> Optional[Path]:
     """Error gain against feedforward, across the excitation band.
 
-    The project's headline result: where the gain crosses 1.
+    Plot the string-stability gain and its threshold at 1.
     """
     data_path = _CACHE / "string_stability.json"
     if force or not data_path.exists():
         data_path.parent.mkdir(parents=True, exist_ok=True)
         _run([
             "scripts/sweep_string_stability.py", "--offline",
-            "--kff", "0.0", "0.2", "0.4", "0.55",
+            "--kff", "0.0", "0.2", "0.4", "0.58",
             "--frequencies", "0.0667", "0.125",
             "--set", "simulation.max_ticks=3000",
             "--out", str(data_path),
@@ -133,17 +110,10 @@ def figure_string_stability(plt, out: Path, force: bool) -> Optional[Path]:
     results = json.loads(data_path.read_text())["results"]
     frequencies = sorted({r["frequency_hz"] for r in results})
 
-    # Both metrics are plotted, not just the worst-case one, because on the
-    # offline fixture's closed test loop they tell different stories: the
-    # ≥8-period window this measurement needs is longer than one lap, so
-    # whichever single follower is crossing the lap join when a run happens to
-    # sample it absorbs a real, curvature-driven transient the gains were
-    # never re-tuned for (docs/REPORT.md §7.1). That inflates exactly one
-    # pairwise ratio and dominates `peak_gain`, the worst-case metric, without
-    # reflecting the platoon's overall propagation behaviour -- which is what
-    # `mean_gain` (the geometric mean across the string) is for. Plotting only
-    # `peak_gain` here previously produced a figure whose title asserted a
-    # crossing the plotted line never actually shows.
+    # Both metrics are plotted, not just the worst-case one, because on the offline
+    # fixture's closed test loop they tell different stories: the ≥8-period window this
+    # measurement needs is longer than one lap, so whichever single follower is crossing
+    # the lap join when a run happens to sample it absorbs a re
     figure, axis = plt.subplots()
     colours = plt.rcParams["axes.prop_cycle"].by_key()["color"]
     for colour, frequency in zip(colours, frequencies):
@@ -179,7 +149,7 @@ def figure_acc_vs_cacc(plt, out: Path, force: bool) -> Optional[Path]:
     figure, axes = plt.subplots(1, 2, figsize=(10.0, 4.0), sharey=True)
 
     for axis, (kff, title) in zip(axes, ((0.0, "ACC ($k_{ff}=0$)"),
-                                        (0.55, "CACC ($k_{ff}=0.55$)"))):
+                                        (0.58, "CACC ($k_{ff}=0.58$)"))):
         # The sweep does not tag its run directories by kff, so the excitation
         # is run directly here with the gain set explicitly.
         tag = f"cacc_trace_{kff}"
@@ -321,7 +291,7 @@ def figure_degradation(plt, out: Path, force: bool) -> Optional[Path]:
         _run([
             "scripts/run_phase3.py", "--offline", "--quiet",
             "--config", "configs/scenarios/phase3_v2v_loss.yaml",
-            "--outage", "40", "70",
+            "--outage", "40", "55",
             "--set", f"logging.output_root={data_dir}",
         ])
     runs = sorted(data_dir.glob("*")) if data_dir.exists() else []

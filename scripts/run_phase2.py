@@ -1,24 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 2: closed-loop control driven by measured state.
-
-Replaces ground truth with radar, IMU and GNSS, and measures what that costs.
-Two distinct questions are answered separately, because conflating them is how
-a perception problem gets misdiagnosed as a control problem:
-
-**How good is the estimate?** Gap RMS error and range-rate RMS error against
-ground truth, plus the fraction of ticks on which the predecessor was correctly
-associated. Ground truth is read every tick purely to score the estimate; it
-never reaches the controller.
-
-**Does the controller still meet its KPIs on the estimate?** The Phase 1 exit
-criteria are re-checked. Degradation here is the *cost of perception*, and
-quantifying it is the point of the phase.
-
-Usage:
-    python scripts/run_phase2.py --offline
-    python scripts/run_phase2.py --offline --config configs/scenarios/phase2_leader_step.yaml
-    python scripts/run_phase2.py --offline --set estimation.estimator=ground_truth
-"""
+"""Phase 2: closed-loop control driven by measured state."""
 
 from __future__ import annotations
 
@@ -121,7 +102,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # Sensors are attached through the same registry that owns the
                 # vehicles, so teardown destroys them in the correct order.
                 suites = {}
-                for vehicle in sim.vehicles[1:]:
+                for vehicle in sim.vehicles:
                     suites[vehicle.id] = attach_sensors(
                         sim.world, sim._registry, vehicle, config.sensors,
                         noise_seed=sim.seeds.seed_for("radar_noise"),
@@ -176,7 +157,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"\n{RED}run failed:{RESET} {type(exc).__name__}: {exc}")
             return 1
 
-    # -- estimator quality --------------------------------------------------- #
+    # estimator quality
     print(f"{DIM}{'-' * 78}{RESET}")
     print(f"{BOLD}estimator quality{RESET}  {DIM}vs. ground truth, after "
           f"{settle:.0f} s settling{RESET}\n")
@@ -202,7 +183,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         estimate_ok &= rms < 0.30
         association_ok &= rate > 99.0
 
-    # -- control performance -------------------------------------------------- #
+    # control performance
     print(f"\n{DIM}{'-' * 78}{RESET}")
     print(f"{BOLD}control performance{RESET}  {DIM}driven by the estimate{RESET}\n")
     print(f"{DIM}  {'idx':>3s} {'mean err':>9s} {'|err| mean':>11s} {'|err| peak':>11s} "

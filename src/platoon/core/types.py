@@ -1,17 +1,4 @@
-"""Immutable domain types exchanged between pipeline stages.
-
-Design rules applied throughout:
-
-* **Frozen dataclasses.** A tick's state must not be mutated after it is
-  produced; a downstream module that needs a variant produces a new object.
-  This removes a whole class of "who modified the gap?" debugging.
-* **Explicit timestamps.** Every state carries the simulation time it refers
-  to. Fusing asynchronous streams (Phase 3) is only tractable if the time
-  reference is never implicit.
-* **Validation at construction.** Actuator ranges and physical invariants are
-  checked in ``__post_init__``. A NaN in a control command should fail loudly
-  in the module that produced it, not silently steer a truck off the road.
-"""
+"""Immutable domain types exchanged between pipeline stages."""
 
 from __future__ import annotations
 
@@ -43,18 +30,7 @@ def _finite(name: str, value: float) -> float:
 
 
 def _range_value(name: str, value: float) -> float:
-    """Validate a range-like quantity, permitting ``+inf`` but never NaN.
-
-    ``+inf`` is a *meaningful* value for a range: it denotes "no target" --
-    the leader, which has no predecessor, or a predecessor beyond sensor
-    range once Phase 2 lands. It behaves correctly in every comparison a
-    controller makes (an infinite gap is never too small) and matches the
-    existing convention that ``time_to_collision()`` returns ``inf`` when not
-    closing.
-
-    NaN and ``-inf`` are always rejected: neither has a defined meaning here,
-    and both would propagate silently through the control maths.
-    """
+    """Validate a range-like quantity, permitting ``+inf`` but never NaN."""
     if math.isnan(value) or value == -math.inf:
         raise ValueError(f"{name} must not be NaN or -inf, got {value!r}")
     return float(value)
@@ -64,9 +40,7 @@ def _clamp(value: float, low: float, high: float) -> float:
     return low if value < low else high if value > high else value
 
 
-# --------------------------------------------------------------------------- #
 # Actuation
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class ControlCommand:
     """Actuator command in CARLA's normalised units.
@@ -129,9 +103,7 @@ class ControlCommand:
         return replace(self, steer=_clamp(_finite("steer", steer), -1.0, 1.0))
 
 
-# --------------------------------------------------------------------------- #
 # Ego / relative state
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class EgoState:
     """Kinematic state of a single vehicle in the world frame.
@@ -265,21 +237,10 @@ class CommStatus:
         return self.messages_dropped / total if total else 0.0
 
 
-# --------------------------------------------------------------------------- #
 # V2V
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class V2VMessage:
-    """A single cooperative-awareness message.
-
-    Mirrors the payload of an ETSI CAM / SAE J2735 BSM reduced to the fields
-    the controller actually consumes. ``accel`` is the feedforward term that
-    makes CACC string-stable at short headway, and is the reason V2V exists in
-    this system at all.
-
-    ``t_send`` is stamped by the transmitter; ``t_recv`` is filled by the
-    channel on delivery. Both are required to measure latency honestly.
-    """
+    """A single cooperative-awareness message."""
 
     sender_id: int
     platoon_id: int
@@ -311,9 +272,7 @@ class V2VMessage:
         return 0.0 if self.t_recv is None else self.t_recv - self.t_send
 
 
-# --------------------------------------------------------------------------- #
 # Decision
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class Decision:
     """Output of the BehaviorPlanner: the setpoints the controllers track."""
@@ -336,9 +295,7 @@ class Decision:
             raise ValueError(f"target_speed must be non-negative, got {self.target_speed}")
 
 
-# --------------------------------------------------------------------------- #
 # Simulation
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class SimSnapshot:
     """Result of one world tick.

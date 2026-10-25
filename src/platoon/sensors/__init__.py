@@ -1,11 +1,4 @@
-"""CARLA sensor wrappers.
-
-Each wrapper owns one sensor actor, handles synchronous-mode queue draining,
-and converts the CARLA payload into a plain domain type from
-:mod:`platoon.core.measurements`. No estimator ever touches a CARLA object,
-which is what allows the estimation stack to be tested against synthetic
-scans with no simulator running.
-"""
+"""CARLA sensor wrappers."""
 
 from __future__ import annotations
 

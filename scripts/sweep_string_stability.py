@@ -1,30 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 4: string stability of CACC, measured as a function of the feedforward.
-
-The project's headline experiment. Phase 1 established that sensor-only PID at
-0.6 s headway has an error gain of about 1.05 per vehicle — the platoon is
-mildly string *unstable*, so a disturbance grows at every position. Phase 3
-supplied the predecessor acceleration the feedforward needs. This script closes
-the loop: sweep ``kff`` from 0 to its design value and locate where the gain
-crosses 1.
-
-Method
-------
-The leader is excited sinusoidally. Each follower's spacing error is projected
-onto the excitation frequency (single-bin DFT) and the ratio between consecutive
-followers gives ``|Gamma|``. A step is *not* used: Phase 1 measured a step
-peak-error ratio of 0.886 while the sinusoid gave 1.05 at identical gains, so a
-step cannot substitute for a frequency response.
-
-``kff = 0`` reproduces the ACC baseline exactly, because the CACC controller
-composes the same PID object rather than reimplementing it — which is what makes
-this a controlled comparison rather than a comparison of two codebases.
-
-Usage:
-    python scripts/sweep_string_stability.py --offline
-    python scripts/sweep_string_stability.py --offline --kff 0.0 0.3 0.55 0.8
-    python scripts/sweep_string_stability.py --offline --frequencies 0.05 0.1 0.2
-"""
+"""Phase 4: string stability of CACC, measured as a function of the feedforward."""
 
 from __future__ import annotations
 
@@ -32,7 +7,7 @@ import argparse
 import json
 import math
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -42,6 +17,7 @@ sys.path.insert(0, str(_ROOT / "src"))
 from platoon.agents.platoon import PlatoonPipeline                   # noqa: E402
 from platoon.analysis.string_stability import (                      # noqa: E402
     analyse_platoon,
+    harmonic_amplitude,
     whole_periods,
 )
 from platoon.comms.channel import V2VChannelModel                    # noqa: E402
@@ -55,32 +31,28 @@ GREEN, RED, YELLOW, BOLD, DIM, RESET = (
 )
 
 
+@contextmanager
 def _offline_context():
+    """Use a long straight road for the longitudinal frequency experiment."""
     sys.path.insert(0, str(_ROOT / "tests"))
     from fakes import fake_carla
 
     from platoon.simulation.carla_api import using_carla_module
 
-    return using_carla_module(fake_carla)
+    original_straight = fake_carla.ROAD_STRAIGHT_M
+    fake_carla.ROAD_STRAIGHT_M = 10_000.0
+    try:
+        with using_carla_module(fake_carla):
+            yield
+    finally:
+        fake_carla.ROAD_STRAIGHT_M = original_straight
 
 
 def _run_excitation(
     base: ConfigManager, kff: float, period_s: float, output_root: str
 ) -> Tuple[Dict[int, List[float]], float, Dict[str, float]]:
     """One sinusoidal run. Returns error traces, dt, and comfort metrics."""
-    # Hold the excitation's peak ACCELERATION constant across frequencies.
-    #
-    # A sinusoid of amplitude A at frequency w demands A*w of peak
-    # acceleration, so sweeping frequency at fixed amplitude also sweeps how
-    # hard the platoon is being driven -- and above a threshold the followers
-    # saturate and the run measures actuator limits rather than string
-    # stability. (The config validator rejects that case outright, which is how
-    # this was caught: a 0.25 Hz point was refused for demanding 1.75 m/s^2
-    # against a 0.90 m/s^2 budget.) Scaling amplitude as 1/w keeps the
-    # frequency axis clean.
-    reference_period = base.config.leader.sine_period_s
-    reference_amplitude = base.config.leader.sine_amplitude_kmh
-    amplitude = reference_amplitude * (period_s / reference_period)
+    amplitude = _excitation_amplitude(base, period_s)
 
     manager = base.derive(
         **{
@@ -92,13 +64,17 @@ def _run_excitation(
     )
     config = manager.config
     traces: Dict[int, List[float]] = {}
+    leader_actual: List[float] = []
+    leader_commanded: List[float] = []
+    command_samples = command_saturated = 0
+    pedal_samples = pedal_saturated = 0
 
     with SimulationManager(manager) as sim:
         channel = V2VChannelModel(config.v2v, rng=sim.seeds.rng("v2v_channel"))
         suites = {
             v.id: attach_sensors(sim.world, sim._registry, v, config.sensors,
                                     noise_seed=sim.seeds.seed_for('radar_noise'))
-            for v in sim.vehicles[1:]
+            for v in sim.vehicles
         }
         sim.tick()
         pipeline = PlatoonPipeline(
@@ -115,14 +91,40 @@ def _run_excitation(
             snapshot = sim.tick()
             for record in pipeline.tick(snapshot):
                 sim.data_logger.write(record)
-                if record.platoon_index == 0:
+                if snapshot.sim_time < analysis_start:
                     continue
+                if record.platoon_index == 0:
+                    if record.speed is not None:
+                        leader_actual.append(record.speed)
+                        leader_commanded.append(
+                            pipeline.leader.profile.target_speed(snapshot.sim_time)
+                        )
+                    continue
+                # String stability is an outcome property of the PHYSICAL
+                # spacing response. ``record.gap_error`` is the fused
+                # estimator signal seen by the controller; projecting it made
+                # the last pair's centimetre-scale response depend on radar
+                # noise and flip across 1.0 with the random seed. Evaluation
+                # truth is already archived independently and does not enter
+                # control, so use it only here for the KPI.
                 if (
-                    snapshot.sim_time >= analysis_start
-                    and record.gap_error is not None
+                    record.gap_truth is not None
+                    and math.isfinite(record.gap_truth)
+                    and record.target_gap is not None
                 ):
                     traces.setdefault(record.platoon_index, []).append(
-                        record.gap_error
+                        record.gap_truth - record.target_gap
+                    )
+                if record.desired_accel is not None:
+                    command_samples += 1
+                    command_saturated += int(
+                        record.desired_accel >= config.control.longitudinal.max_accel - 1e-6
+                        or record.desired_accel <= -config.control.longitudinal.max_decel + 1e-6
+                    )
+                if record.throttle is not None and record.brake is not None:
+                    pedal_samples += 1
+                    pedal_saturated += int(
+                        record.throttle >= 0.999 or record.brake >= 0.999
                     )
 
         # Comfort metrics come from PlatoonSummary, which already excludes the
@@ -133,12 +135,38 @@ def _run_excitation(
         # makes that mistake unavailable rather than merely corrected.
         stats = pipeline.summary.to_dict()["per_follower"]
 
+    commanded_amp = harmonic_amplitude(
+        leader_commanded, config.simulation.fixed_delta_seconds,
+        1.0 / period_s,
+    )[0]
+    actual_amp = harmonic_amplitude(
+        leader_actual, config.simulation.fixed_delta_seconds,
+        1.0 / period_s,
+    )[0]
     comfort = {
         "peak_jerk": max(v["peak_comfort_jerk_ms3"] for v in stats.values()),
         "peak_accel": max(v["peak_abs_accel_ms2"] for v in stats.values()),
         "min_gap": min(v["min_gap_m"] for v in stats.values()),
+        "leader_input_gain": actual_amp / commanded_amp if commanded_amp > 1e-9 else float("nan"),
+        "command_saturation_pct": 100.0 * command_saturated / command_samples if command_samples else 0.0,
+        "pedal_saturation_pct": 100.0 * pedal_saturated / pedal_samples if pedal_samples else 0.0,
     }
     return traces, config.simulation.fixed_delta_seconds, comfort
+
+
+def _excitation_amplitude(base: ConfigManager, period_s: float) -> float:
+    """Largest useful small-signal speed amplitude for this frequency."""
+    config = base.config
+    omega = 2.0 * math.pi / period_s
+    acceleration_budget = 0.5 * config.control.longitudinal.max_accel
+    jerk_budget = 0.8 * config.control.longitudinal.max_jerk
+    acceleration_limited_kmh = acceleration_budget / omega * 3.6
+    jerk_limited_kmh = jerk_budget / (omega * omega) * 3.6
+    return min(
+        config.leader.sine_amplitude_kmh,
+        acceleration_limited_kmh,
+        jerk_limited_kmh,
+    )
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -148,7 +176,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=str(_ROOT / "configs" / "scenarios" / "phase4_string_stability.yaml"),
     )
     parser.add_argument("--kff", type=float, nargs="+",
-                        default=[0.0, 0.2, 0.4, 0.55, 0.7])
+                        default=[0.0, 0.2, 0.4, 0.58, 0.7])
     parser.add_argument("--frequencies", type=float, nargs="+", default=[0.0667])
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--out", default="")
@@ -179,19 +207,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     print()
 
     results: List[dict] = []
+    failed_by_kff: set[float] = set()
     tmp_root = str(_ROOT / "runs" / "_sweep")
     context = _offline_context() if args.offline else nullcontext()
 
     with context:
         for frequency in args.frequencies:
             period = 1.0 / frequency
-            amplitude = (
-                base.config.leader.sine_amplitude_kmh
-                * (period / base.config.leader.sine_period_s)
-            )
+            amplitude = _excitation_amplitude(base, period)
             print(f"{BOLD}excitation {frequency:.4f} Hz{RESET} "
                   f"{DIM}(period {period:.1f} s, amplitude {amplitude:.2f} km/h "
-                  f"-- scaled to hold peak acceleration constant){RESET}\n")
+                  f"-- SNR/acceleration limited){RESET}\n")
             print(f"{DIM}  {'kff':>5s} | {'amplitudes (m)':>28s} | {'gains':>20s} | "
                   f"{'peak':>6s} {'jerk':>6s} {'verdict':>9s}{RESET}")
             print(f"{DIM}  {'-' * 84}{RESET}")
@@ -203,6 +229,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 except PlatoonError as exc:
                     print(f"  {kff:5.2f} | {RED}failed: {exc}{RESET}")
+                    failed_by_kff.add(kff)
                     continue
 
                 trimmed = {
@@ -210,6 +237,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     for index, samples in traces.items()
                 }
                 result = analyse_platoon(trimmed, dt, frequency)
+                measurement_valid = (
+                    0.90 <= comfort["leader_input_gain"] <= 1.10
+                    and comfort["command_saturation_pct"] < 1.0
+                    and comfort["pedal_saturation_pct"] < 1.0
+                )
 
                 amplitudes = "  ".join(
                     f"{result.amplitudes[i]:.3f}" for i in sorted(result.amplitudes)
@@ -217,21 +249,30 @@ def main(argv: Optional[List[str]] = None) -> int:
                 gains = "  ".join(
                     f"{result.gains[i]:.3f}" for i in sorted(result.gains)
                 )
-                stable = result.string_stable
+                stable = result.string_stable and measurement_valid
                 verdict = (
                     f"{GREEN}STABLE{RESET}" if stable else f"{RED}UNSTABLE{RESET}"
                 )
+                if not measurement_valid:
+                    verdict = f"{YELLOW}INVALID{RESET}"
                 comfort_flag = "" if comfort["peak_jerk"] <= 1.0 else f" {RED}jerk!{RESET}"
                 print(f"  {kff:5.2f} | {amplitudes:>28s} | {gains:>20s} | "
                       f"{result.peak_gain:6.3f} {comfort['peak_jerk']:6.2f} "
                       f"{verdict:>18s}{comfort_flag}")
+                print(f"        {DIM}input gain {comfort['leader_input_gain']:.3f}; "
+                      f"command saturation {comfort['command_saturation_pct']:.1f}%; "
+                      f"pedal saturation {comfort['pedal_saturation_pct']:.1f}%{RESET}")
 
                 entry = result.to_dict()
-                entry.update({"kff": kff, **{k: round(v, 4) for k, v in comfort.items()}})
+                entry.update({
+                    "kff": kff,
+                    "measurement_valid": measurement_valid,
+                    **{k: round(v, 4) for k, v in comfort.items()},
+                })
                 results.append(entry)
             print()
 
-    # -- verdict -------------------------------------------------------------- #
+    # verdict
     print(f"{DIM}{'-' * 78}{RESET}")
     print(f"{BOLD}findings{RESET}\n")
 
@@ -257,7 +298,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         entries = by_kff[kff]
         worst_gain = max(e["peak_gain"] for e in entries)
         worst_jerk = max(e["peak_jerk"] for e in entries)
-        all_stable = all(e["string_stable"] for e in entries)
+        all_stable = all(
+            e["string_stable"] and e.get("measurement_valid", True)
+            for e in entries
+        ) and len(entries) == len(args.frequencies) and kff not in failed_by_kff
         comfortable = worst_jerk <= 1.0
         verdict = (
             f"{GREEN}stable{RESET}" if all_stable and comfortable

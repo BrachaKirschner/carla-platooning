@@ -1,22 +1,4 @@
-"""Per-run artefact directory and provenance capture.
-
-Every run gets an isolated, self-describing directory:
-
-    runs/20260726-143012_phase0_foundation_a1b2c3d4/
-        config.yaml       fully resolved configuration
-        metadata.json     provenance: versions, git commit, seeds, outcome
-        telemetry.csv     per-tick time series
-        events.jsonl      discrete events
-        run.log           full-verbosity console log
-
-The directory name embeds the config hash, so two runs of the same parameters
-are visibly the same experiment, and a changed parameter is visible without
-opening a file.
-
-The metadata is written on entry *and* rewritten on exit. A run killed
-mid-flight therefore still leaves a metadata file marking it incomplete, so a
-partial run can never be mistaken for a successful one during analysis.
-"""
+"""Per-run artefact directory and provenance capture."""
 
 from __future__ import annotations
 
@@ -108,7 +90,7 @@ class RunContext:
         # closes it. See _finalise_on_exit for why this matters.
         atexit.register(self._finalise_on_exit)
 
-    # -- construction ------------------------------------------------------- #
+    # construction
     @classmethod
     def create(
         cls,
@@ -163,7 +145,7 @@ class RunContext:
         context.write_metadata()
         return context
 
-    # -- paths -------------------------------------------------------------- #
+    # paths
     def path(self, filename: str) -> Path:
         return self.run_dir / filename
 
@@ -187,7 +169,7 @@ class RunContext:
     def log_path(self) -> Path:
         return self.path("run.log")
 
-    # -- metadata ----------------------------------------------------------- #
+    # metadata
     def update_metadata(self, **entries: Any) -> None:
         self.metadata.update(entries)
 
@@ -233,18 +215,7 @@ class RunContext:
         atexit.unregister(self._finalise_on_exit)
 
     def _finalise_on_exit(self) -> None:
-        """Last-resort finalisation, registered with :mod:`atexit`.
-
-        Without this a run that dies abruptly -- a timeout during map reload,
-        an interrupt, an unhandled error in a caller that never reaches its
-        cleanup -- leaves `metadata.json` claiming `status: running` forever.
-        An artefact that describes itself as in progress cannot be told apart
-        from one that is genuinely still going, which makes a directory of runs
-        unusable as an experimental record.
-
-        Deliberately silent: at interpreter shutdown there is nowhere useful to
-        report, and failing here would mask the original error.
-        """
+        """Last-resort finalisation, registered with :mod:`atexit`."""
         if self._finalised:
             return
         try:

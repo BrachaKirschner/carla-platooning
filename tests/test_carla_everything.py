@@ -1,39 +1,5 @@
-"""One exhaustive, narrated pass over every CARLA-facing component and every
-shipped scenario configuration.
-
-This is deliberately not a set of small, independent ``test_*`` functions.
-The other files in this directory already cover individual units in that
-style (``test_simulation_integration.py``, ``test_phase2_perception.py``,
-...); this file exists to answer a different question in one place and with
-one narrated report: "does the *whole* CARLA integration surface -- from the
-raw connection handshake up through a full platoon run on every scenario
-config the project ships -- still work, end to end, right now?"
-
-Everything runs against ``tests/fakes/fake_carla.py`` (see that module's
-docstring), so it needs no simulator and no GPU, and it is the same
-substitution the rest of the suite already relies on for CI.
-
-Run it three ways:
-
-    pytest -s tests/test_carla_everything.py     # narrated output, pytest
-    python tests/run_tests.py test_carla_everything.py -v
-    python tests/test_carla_everything.py         # standalone, always narrated
-
-Sections, in order:
-
-    1.  CARLA module injection (the dependency-inversion seam itself)
-    2.  Connection layer: handshake, retries, versioning, world/map lifecycle
-    3.  World settings lifecycle, weather, and the determinism guarantees
-    4.  Blueprint resolution and lane-aware platoon spawning
-    5.  Actor registry and guaranteed teardown
-    6.  Sensors: radar, lidar, GNSS, IMU, collision
-    7.  Vehicle actuation, autopilot, and physics
-    8.  V2V communications: channel, transmitter, topology
-    9.  The cut-in scenario actor's full lifecycle
-    10. A complete SimulationManager run: artefacts, failure handling,
-        reproducibility
-    11. Every scenario configuration under configs/scenarios/, run end to end
-        through the full perception/control/comms pipeline
+"""One exhaustive, narrated pass over every CARLA-facing component and every shipped
+scenario configuration.
 """
 
 from __future__ import annotations
@@ -99,9 +65,7 @@ GREEN, RED, YELLOW, BOLD, DIM, RESET = (
 )
 
 
-# --------------------------------------------------------------------------- #
 # Narrated report
-# --------------------------------------------------------------------------- #
 class Report:
     """Prints and remembers a PASS/FAIL line for every check, in order."""
 
@@ -157,9 +121,7 @@ def _sync_world(**kwargs):
     return world
 
 
-# --------------------------------------------------------------------------- #
 # 1. CARLA module injection
-# --------------------------------------------------------------------------- #
 def _section_injection(report: Report) -> None:
     report.section("1. CARLA module injection (the dependency-inversion seam)")
 
@@ -186,9 +148,7 @@ def _section_injection(report: Report) -> None:
         report.check("a missing CARLA module raises an actionable CarlaUnavailableError", ok, detail)
 
 
-# --------------------------------------------------------------------------- #
 # 2. Connection layer
-# --------------------------------------------------------------------------- #
 def _section_connection(report: Report) -> None:
     report.section("2. Connection layer (CarlaConnection)")
 
@@ -258,9 +218,7 @@ def _section_connection(report: Report) -> None:
                  any("Town" in m for m in maps), f"{len(maps)} maps")
 
 
-# --------------------------------------------------------------------------- #
 # 3. World settings lifecycle and determinism
-# --------------------------------------------------------------------------- #
 def _section_world_settings(report: Report) -> None:
     report.section("3. World settings lifecycle, weather, and determinism")
 
@@ -357,9 +315,7 @@ def _section_world_settings(report: Report) -> None:
         manager6.restore_settings()
 
 
-# --------------------------------------------------------------------------- #
 # 4. Blueprint resolution and platoon spawning
-# --------------------------------------------------------------------------- #
 def _section_spawning(report: Report) -> None:
     report.section("4. Blueprint resolution and lane-aware platoon spawning")
 
@@ -477,9 +433,7 @@ def _section_spawning(report: Report) -> None:
     )
 
 
-# --------------------------------------------------------------------------- #
 # 5. Actor registry
-# --------------------------------------------------------------------------- #
 def _section_registry(report: Report) -> None:
     report.section("5. Actor registry and guaranteed teardown")
 
@@ -519,9 +473,7 @@ def _section_registry(report: Report) -> None:
                  bulk_registry.destroy_all() == 6 and len(bulk_world.get_actors()) == 0)
 
 
-# --------------------------------------------------------------------------- #
 # 6. Sensors
-# --------------------------------------------------------------------------- #
 def _section_sensors(report: Report) -> None:
     report.section("6. Sensors: radar, lidar, GNSS, IMU, collision")
 
@@ -608,9 +560,7 @@ def _section_sensors(report: Report) -> None:
     report.check("suite.destroy() stops and destroys every sensor without raising", True)
 
 
-# --------------------------------------------------------------------------- #
 # 7. Vehicle actuation, autopilot, physics
-# --------------------------------------------------------------------------- #
 def _section_actuation(report: Report) -> None:
     report.section("7. Vehicle actuation, autopilot, and physics")
 
@@ -659,9 +609,7 @@ def _section_actuation(report: Report) -> None:
                  math.isclose(fx0, fx1, abs_tol=1e-9))
 
 
-# --------------------------------------------------------------------------- #
 # 8. V2V communications
-# --------------------------------------------------------------------------- #
 def _section_comms(report: Report) -> None:
     report.section("8. V2V communications: channel, transmitter, topology")
 
@@ -723,9 +671,7 @@ def _section_comms(report: Report) -> None:
     )
 
 
-# --------------------------------------------------------------------------- #
 # 9. Cut-in scenario actor
-# --------------------------------------------------------------------------- #
 def _section_cutin(report: Report) -> None:
     report.section("9. Cut-in scenario: a foreign vehicle takes the gap")
 
@@ -759,9 +705,7 @@ def _section_cutin(report: Report) -> None:
                  0.0 < gap < 200.0, f"{gap:.2f} m")
 
 
-# --------------------------------------------------------------------------- #
 # 10. Full SimulationManager lifecycle
-# --------------------------------------------------------------------------- #
 def _section_full_lifecycle(report: Report) -> None:
     report.section("10. A complete run: setup, tick loop, artefacts, teardown")
 
@@ -847,11 +791,9 @@ def _section_full_lifecycle(report: Report) -> None:
                  first == second and first[-1] > first[0])
 
 
-# --------------------------------------------------------------------------- #
 # 11. Every shipped scenario, end to end
-# --------------------------------------------------------------------------- #
 def _run_scenario(path: Path, tmp: str) -> dict:
-    """Run one scenario config through the full production pipeline."""
+    """Run one scenario config through the complete project pipeline."""
     manager = ConfigManager.load(path, set_args=[
         f"logging.output_root={tmp}", "logging.console_level=CRITICAL",
     ])
@@ -945,9 +887,7 @@ def _section_scenario_sweep(report: Report) -> None:
             report.check(name, False, f"unexpected {type(exc).__name__}: {exc}")
 
 
-# --------------------------------------------------------------------------- #
 # Orchestration
-# --------------------------------------------------------------------------- #
 def _run_everything() -> Report:
     report = Report()
     print(f"\n{BOLD}Everything, in CARLA{RESET}")
@@ -983,13 +923,7 @@ def _run_everything() -> Report:
 
 
 def test_everything_in_carla() -> None:
-    """One long, narrated pass over every CARLA component and every scenario.
-
-    See the module docstring for the full list of what this exercises. On
-    failure the printed report above names exactly which check(s) failed;
-    this assertion exists only to give pytest / tests/run_tests.py a pass/fail
-    signal.
-    """
+    """One long, narrated pass over every CARLA component and every scenario."""
     report = _run_everything()
     assert report.all_ok, f"{len(report.failures)} check(s) failed: {report.failures}"
 

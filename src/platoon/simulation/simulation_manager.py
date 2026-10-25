@@ -1,22 +1,4 @@
-"""Composition root: owns the run lifecycle end to end.
-
-Everything the run needs is constructed here in dependency order and torn down
-in the exact reverse. Teardown ordering is not cosmetic -- it is the difference
-between a clean exit and a server left unusable:
-
-1. flush and close telemetry (so a crash still yields data),
-2. destroy actors (**while still in synchronous mode**, because batch
-   destruction needs a tick to complete),
-3. tick once to let the destruction commands execute,
-4. restore world settings and the traffic manager,
-5. finalise run metadata.
-
-Doing (4) before (2) is the classic bug: the server switches to asynchronous
-mode with actors still queued for destruction, and they leak into the next run.
-
-The manager is a context manager, so all of this happens on exception and on
-Ctrl-C as well as on normal completion.
-"""
+"""Top-level simulation lifecycle and tick loop."""
 
 from __future__ import annotations
 
@@ -26,6 +8,7 @@ from typing import Any, List, Optional
 
 from platoon.config.manager import ConfigManager
 from platoon.config.schema import RootConfig
+from platoon.control.mapper import ControlMapper
 from platoon.core.enums import TerminationReason
 from platoon.core.exceptions import SimulationError
 from platoon.core.types import SimSnapshot
@@ -81,7 +64,7 @@ class SimulationManager:
         self._error: Optional[str] = None
         self._previous_sigint: Any = None
 
-    # -- setup -------------------------------------------------------------- #
+    # setup
     def setup(self) -> "SimulationManager":
         """Bring the whole stack up. Safe to call once."""
         if self._setup_complete:
@@ -140,8 +123,9 @@ class SimulationManager:
 
         if cfg.platoon.initial_speed_kmh > 0:
             self._apply_initial_speed()
-
-        self._world_manager.warmup()
+            self._condition_drivetrains()
+        else:
+            self._world_manager.warmup()
         self._record_setup_metadata()
 
         self._setup_complete = True
@@ -184,11 +168,35 @@ class SimulationManager:
             vehicle.set_target_velocity(speed_ms)
         _log.info("initial velocity injected: %.1f m/s", speed_ms)
 
+    def _condition_drivetrains(self) -> None:
+        assert self._world_manager is not None
+        target = self._config.platoon.initial_speed_kmh / 3.6
+        dt = self._config.simulation.fixed_delta_seconds
+        mappers = [ControlMapper(self._config.control.mapper) for _ in self._vehicles]
+        ticks = self._config.simulation.warmup_ticks
+        for _ in range(ticks):
+            for vehicle, mapper in zip(self._vehicles, mappers):
+                ego = vehicle.get_ground_truth(0.0)
+                desired = self._config.control.longitudinal.speed_kp * (target - ego.speed)
+                desired = max(
+                    -self._config.control.longitudinal.max_decel,
+                    min(self._config.control.longitudinal.max_accel, desired),
+                )
+                vehicle.apply_control(mapper.to_command(desired, 0.0, ego, dt))
+            self._world_manager.tick()
+        if ticks:
+            _log.info(
+                "drivetrain conditioning complete: %d ticks (%.2f s) at %.1f m/s",
+                ticks, ticks * dt, target,
+            )
+
     def _record_setup_metadata(self) -> None:
         assert self._run is not None and self._factory is not None
+        carla_info = self._connection.version_info() if self._connection else {}
         self._run.update_metadata(
+            simulation_backend=carla_info.get("backend", "unknown"),
             config_sources=list(self._config_manager.sources),
-            carla=self._connection.version_info() if self._connection else {},
+            carla=carla_info,
             seeds={
                 "master": self._seeds.master_seed,
                 "repetition": self._repetition,
@@ -204,7 +212,7 @@ class SimulationManager:
         )
         self._run.write_metadata()
 
-    # -- signal handling ---------------------------------------------------- #
+    # signal handling
     def _install_signal_handler(self) -> None:
         """Turn Ctrl-C into a clean shutdown.
 
@@ -232,7 +240,7 @@ class SimulationManager:
                 pass
             self._previous_sigint = None
 
-    # -- run loop ----------------------------------------------------------- #
+    # run loop
     def tick(self) -> SimSnapshot:
         """Advance one step, publishing simulation time and compute cost."""
         if not self._setup_complete:
@@ -283,7 +291,7 @@ class SimulationManager:
         self._interrupted = True
         self._termination = reason
 
-    # -- teardown ----------------------------------------------------------- #
+    # teardown
     def teardown(self) -> None:
         """Release everything in strict reverse-dependency order. Idempotent."""
         if self._torn_down:
@@ -305,14 +313,6 @@ class SimulationManager:
                 destroyed = self._registry.destroy_all()
                 if destroyed and self._world_manager is not None:
                     # A RAW tick, bypassing the SimClock's determinism check.
-                    #
-                    # Destroying a batch of actors consumes a server frame, so
-                    # the frame counter advances by more than one across this
-                    # step and the check reported "frame discontinuity at tick
-                    # N" at the end of EVERY live run -- an alarming error on a
-                    # run that had in fact been perfectly deterministic
-                    # throughout. Teardown is not part of the simulation and
-                    # must not be measured as if it were.
                     self._world_manager.tick_raw()
             except Exception as exc:
                 _log.error("error destroying actors: %s", exc)
@@ -351,7 +351,7 @@ class SimulationManager:
         #    undeletable on Windows, where an open file cannot be unlinked.
         close_log_file()
 
-    # -- context manager ---------------------------------------------------- #
+    # context manager
     def __enter__(self) -> "SimulationManager":
         return self.setup()
 
@@ -364,7 +364,7 @@ class SimulationManager:
         self.teardown()
         return False  # never swallow exceptions
 
-    # -- accessors ---------------------------------------------------------- #
+    # accessors
     @property
     def config(self) -> RootConfig:
         return self._config

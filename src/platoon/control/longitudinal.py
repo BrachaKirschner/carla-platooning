@@ -1,30 +1,5 @@
-"""Longitudinal gap regulation.
-
-Returns a **desired acceleration in m/s^2**, never a pedal position. The
-separation is deliberate: expressed in physical units the control law is
-comparable across vehicles, analysable for string stability, and independent
-of CARLA's actuator nonlinearity, which lives entirely in
-:mod:`platoon.control.mapper`.
-
-Phase 1 provides the PID baseline. Phase 4 adds the CACC variant, which is
-this law plus the V2V feedforward term ``kff * a_predecessor``; the ablation
-between them is a config string.
-
-Three details that separate a controller that works from one that oscillates:
-
-**The error derivative under constant time headway.** With
-``e = d - (d0 + h*v_ego)`` the exact derivative is
-``de/dt = range_rate - h*a_ego``. Dropping the second term -- which almost
-every tutorial implementation does -- removes the damping that the headway
-policy is supposed to provide, and produces a controller that hunts.
-
-**The speed governor.** Gap control alone accelerates without limit when the
-gap is large. A real ACC takes ``min(gap-control, speed-control)``, so the
-follower converges to cruise speed rather than chasing an unbounded setpoint.
-
-**Anti-windup.** The output saturates constantly (every gap-closing manoeuvre
-hits ``max_accel``). Integrating through saturation stores demand that must be
-paid back as overshoot on the far side.
+"""PID longitudinal control for predecessor following. The controller works in acceleration
+units and includes anti-windup, speed limiting, output filtering, and jerk limiting.
 """
 
 from __future__ import annotations
@@ -56,13 +31,7 @@ _log = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class LongitudinalDiagnostics:
-    """Internal terms of the last computation, for telemetry and tuning.
-
-    Exposing the split between proportional, integral, derivative and
-    feedforward contributions is what makes gain tuning an inspection rather
-    than a guess, and it is what the Phase 6 report needs to explain *why* a
-    condition behaved as it did.
-    """
+    """Terms from the latest control calculation, used in telemetry."""
 
     gap_error: float = 0.0
     error_rate: float = 0.0
@@ -94,15 +63,7 @@ class PIDLongitudinalController:
         headway: float = 0.0,
         feedforward_gain: float = 0.0,
     ) -> None:
-        """
-        Args:
-            config: Gains and actuator limits.
-            headway: Spacing-policy time headway, used for the exact error
-                derivative. Zero for a constant-distance policy.
-            feedforward_gain: Predecessor-acceleration feedforward. Zero in
-                Phase 1 -- the term requires V2V, which does not exist yet, so
-                using ground-truth predecessor acceleration here would make the
-                baseline unachievable in practice and flatter the comparison.
+        """Args: config: Gains and actuator limits. headway: Spacing-policy time headway, used for the exact error derivative. Zero for a constant-distance policy. feedforward_gain: Predecessor-acceleration feedforward. Zero in Phase 1 -- the term requires V2V, which does not exist yet, so using ground-truth predecessor acceleration here would make the baseline unachievable in practice and flatter the comparison.
         """
         self._cfg = config
         self._headway = headway
@@ -113,7 +74,7 @@ class PIDLongitudinalController:
         self._filtered_accel: Optional[float] = None
         self._diagnostics = LongitudinalDiagnostics()
 
-    # -- interface ---------------------------------------------------------- #
+    # interface
     def compute(
         self,
         ego: EgoState,
@@ -127,7 +88,7 @@ class PIDLongitudinalController:
 
         cfg = self._cfg
 
-        # --- gap control ---------------------------------------------------
+        # gap control
         gap_error = rel.gap - decision.target_gap
 
         # Exact CTH error derivative. ``a_ego`` is the *measured* acceleration
@@ -151,18 +112,18 @@ class PIDLongitudinalController:
 
         accel_gap = p_term + i_term + d_term + ff_term
 
-        # --- speed governor -------------------------------------------------
+        # speed governor
         accel_speed = cfg.speed_kp * (decision.target_speed - ego.speed)
 
         # ACC arbitration: whichever demand is more conservative wins.
         speed_governed = accel_speed < accel_gap
         accel_raw = min(accel_gap, accel_speed)
 
-        # --- emergency override --------------------------------------------
+        # emergency override
         if decision.emergency:
             accel_raw = -cfg.emergency_decel
 
-        # --- saturation, with anti-windup ----------------------------------
+        # saturation, with anti-windup
         upper, lower = cfg.max_accel, -cfg.max_decel
         if decision.emergency:
             lower = -cfg.emergency_decel
@@ -181,58 +142,14 @@ class PIDLongitudinalController:
         else:
             i_term = cfg.ki * self._integral
 
-        # --- jerk limiting --------------------------------------------------
+        # jerk limiting
         # Comfort KPI is jerk < 1 m/s^3. Emergency braking is exempt: a comfort
         # limit must never delay a safety response.
         jerk_limited = False
-        # The limit is relaxed when the platoon is far out of formation.
-        #
-        # A jerk limit of 1 m/s^3 lets the command rise only 0.05 m/s^2 per
-        # tick, so from a standstill it takes 1.5 s of pure ramping to reach
-        # the acceleration limit. That is right for comfort at station-keeping
-        # and wrong for recovery: measured live, a follower stopped 39 m behind
-        # an 8 m target, with the vehicle ahead pulling away at 9 m/s, was
-        # still ramping while the gap grew past 200 m. The gap loop was
-        # correctly demanding +31 m/s^2; the limiter passed +0.05.
-        #
-        # Comfort is a passenger-ride criterion and only meaningful when the
-        # vehicle is in formation. Recovery from a large error is a transient
-        # the KPI window is not measuring, and refusing to recover is worse
-        # than being briefly uncomfortable.
-        # A COMMANDED gap change is not a recovery.
-        #
-        # CUTIN_RESPONSE and the degraded-headway widening deliberately move
-        # the setpoint by tens of metres, which would otherwise look identical
-        # to an unplanned divergence and relax the comfort limit exactly when
-        # the manoeuvre should be comfortable. Recovery is for errors the
-        # controller did not ask for, so a large error while the vehicle is
-        # still moving in formation does not qualify -- only one paired with a
-        # speed far below the vehicle ahead does.
-        # Divergence is a SPEED condition, not a gap-error condition.
-        #
-        # Testing gap error alone fails at the moment it matters. Under a
-        # constant-time-headway policy the target is `d0 + h*v`, so as the
-        # follower slows the target shrinks with it and the error stays small.
-        # Measured live: a follower stopped at 0.94 m/s behind a predecessor
-        # doing 7.50 m/s had a gap error of +0.16 m -- nominally in formation,
-        # actually diverging, and the comfort jerk limit kept the recovery
-        # command ramping for 3.2 s while the gap grew past 50 m.
-        #
-        # The discriminator is whether the gap has ALREADY reached its target
-        # while the follower is still much slower than the vehicle ahead. That
-        # combination can only diverge further. Deliberately opening a gap
-        # (cut-in response, degraded headway) is the opposite case: the target
-        # jumps up and the gap is BELOW it, so the comfort limit correctly
-        # continues to apply to the manoeuvre.
-        # Modes that deliberately move the setpoint are excluded outright.
-        #
-        # Inferring this from geometry alone is fragile: during a cut-in
-        # response the gap eventually reaches its raised target while the
-        # follower is still slower than the vehicle ahead, which is
-        # indistinguishable from divergence by measurement. The planner already
-        # knows it commanded the change, so it is the authority. This keeps the
-        # comfort limit binding through exactly the manoeuvres that should be
-        # smooth, and is auditable from the telemetry's mode column.
+        # A follower that is far behind and much slower than its predecessor
+        # gets a larger recovery limit; the normal comfort ramp is too slow to
+        # regain formation from rest. Planner-requested gap changes remain
+        # comfort-limited and therefore do not count as recovery.
         commanded_manoeuvre = decision.mode in _SETPOINT_CHANGING_MODES
         recovering = (
             rel.has_target
@@ -255,7 +172,7 @@ class PIDLongitudinalController:
                 accel_sat = self._last_accel_cmd + math.copysign(max_delta, delta)
                 jerk_limited = True
 
-        # --- output filtering ----------------------------------------------
+        # output filtering
         accel_cmd = self._low_pass(accel_sat, dt) if not decision.emergency else accel_sat
         self._last_accel_cmd = accel_cmd
 
@@ -276,7 +193,7 @@ class PIDLongitudinalController:
         )
         return accel_cmd
 
-    # -- internals ---------------------------------------------------------- #
+    # internals
     def _low_pass(self, value: float, dt: float) -> float:
         """First-order low-pass on the acceleration command.
 
@@ -292,13 +209,9 @@ class PIDLongitudinalController:
         self._filtered_accel += alpha * (value - self._filtered_accel)
         return self._filtered_accel
 
-    # -- lifecycle ---------------------------------------------------------- #
+    # lifecycle
     def reset(self) -> None:
-        """Clear integrator and filter state between repetitions.
-
-        Without this, integrator windup from repetition *n* biases repetition
-        *n+1* and quietly corrupts the mean-and-CI statistics.
-        """
+        """Clear integrator and filter state between repetitions."""
         self._integral = 0.0
         self._last_accel_cmd = 0.0
         self._filtered_accel = None

@@ -1,29 +1,4 @@
-"""Batch experiment execution.
-
-Runs a grid of experimental conditions across repetitions and collects their
-KPIs, so the ablations in Phase 6 are a data-collection exercise rather than a
-scripting one.
-
-Two properties make the results usable as evidence rather than anecdote.
-
-**Conditions share seeds.** Repetition *r* of every condition uses the same
-derived seed, so the leader profile, the sensor-noise sequence and the channel
-loss pattern are identical across conditions. The comparison is therefore
-*paired*, and the between-seed variance — which in this system is larger than
-most of the effects being measured — cancels. This is the reason
-:class:`~platoon.utils.seeding.SeedManager` was built to derive per-repetition
-seeds in Phase 0.
-
-**Failures are recorded, not fatal.** A 200-run sweep must not be lost to one
-bad seed. A run that raises is captured with its traceback and reported in the
-summary; the sweep continues. A condition whose runs mostly fail is a result in
-itself, and one that silently vanished would not be.
-
-The runner does not know what a condition *means*. It takes dotted config
-overrides and executes them, so a new ablation axis needs no code here — which
-is the whole reason every experimental condition in Phases 1–5 was built as a
-config value rather than a branch.
-"""
+"""Batch experiment execution."""
 
 from __future__ import annotations
 
@@ -113,7 +88,7 @@ class ExperimentRunner:
         self._repetitions = repetitions
         self._outcomes: List[RunOutcome] = []
 
-    # -- execution ----------------------------------------------------------- #
+    # execution
     def run(
         self,
         conditions: Sequence[Condition],
@@ -162,7 +137,7 @@ class ExperimentRunner:
                 wall_clock_s=time.perf_counter() - started,
             )
 
-    # -- collection ---------------------------------------------------------- #
+    # collection
     def metric_series(self, condition: str, metric: str) -> List[float]:
         """Values of one metric for one condition, ordered by repetition.
 

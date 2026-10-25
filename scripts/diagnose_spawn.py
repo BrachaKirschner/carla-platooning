@@ -1,33 +1,5 @@
 #!/usr/bin/env python3
-"""Diagnose platoon spawn geometry against a live CARLA server.
-
-Written in response to a spawn failure on CARLA 0.9.16 / Town04, where all
-three vehicles were placed at the same point: the reported bumper-to-bumper gap
-was exactly -8.47 m, which is exactly minus one vehicle length, meaning the
-longitudinal separation was exactly zero.
-
-Rather than guess at the cause, this measures what the map actually does:
-
-1. what `get_spawn_points()` returns at the configured index,
-2. what `get_waypoint()` projects that to,
-3. what `waypoint.previous(step)` returns at each step, and crucially **how far
-   the waypoint actually moved** versus how far it was asked to move,
-4. whether the resulting transforms are distinct,
-5. which spawn points on this map have enough continuous lane behind them to
-   hold the configured platoon.
-
-Point 3 is the one that matters. `VehicleFactory._walk_back` decrements its
-distance budget by the step size on every iteration, but if `previous()` returns
-a waypoint at (or very near) the same position — which it can at a road
-boundary, in a junction, or where the lane's `s` parameter does not advance —
-the budget is consumed without the waypoint moving, and every follower is
-placed on top of the leader.
-
-Usage:
-    python scripts/diagnose_spawn.py
-    python scripts/diagnose_spawn.py --set carla.map_name=Town06
-    python scripts/diagnose_spawn.py --scan          # rank all spawn points
-"""
+"""Inspect lane geometry and find usable platoon spawn points."""
 
 from __future__ import annotations
 
@@ -88,18 +60,7 @@ def _heading_delta(a, b) -> float:
 
 
 def _walk(carla_map, start, budget: float):
-    """Walk backwards, returning (arc, heading change, junction, completed).
-
-    Arc length is the measure that matters: vehicles are placed ALONG the lane,
-    so the platoon needs that much lane, not that much straight-line distance.
-    Comparing straight-line displacement to the required length -- as an earlier
-    version of this script did -- reports FAIL on any curved but perfectly
-    usable stretch.
-
-    Heading change is reported separately, because it is a different failure:
-    spacing is measured bumper-to-bumper along the follower's heading, so on a
-    bend the achieved gap is smaller than the configured one.
-    """
+    """Walk backwards, returning (arc, heading change, junction, completed)."""
     current, arc, turned, junction, remaining = start, 0.0, 0.0, False, budget
     steps = 0
     while remaining > 1e-3 and steps < 400:

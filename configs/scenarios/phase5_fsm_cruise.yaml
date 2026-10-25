@@ -20,4 +20,6 @@ control:
     # crossover, which the Phase 5 scenarios traverse repeatedly as the platoon
     # stops and re-forms. Measured 27% there and ~0% in the Phase 1 step, so it
     # is set per scenario rather than globally -- see docs/development/PHASE5.md.
-    jerk_command_fraction: 0.75
+    # A second live campaign measured p99=1.05 at 0.65 and p99=0.98 at 0.55;
+    # the lower value kept nominal gaps and modes within every acceptance KPI.
+    jerk_command_fraction: 0.55

@@ -1,23 +1,4 @@
-"""Ground-truth state estimation.
-
-Phase 1 has no sensors, so the pipeline is fed with exact simulator state. The
-important discipline is that it is fed **through the estimator interface**
-rather than by having the controller read the vehicle directly. Two
-consequences:
-
-* Phase 2 and 3 swap in the real estimator with no change to any controller,
-  planner or agent.
-* Ground truth remains available afterwards as the *reference* against which
-  estimator error is measured, which is what the Phase 2 evaluation reports.
-
-The estimator satisfies :class:`platoon.core.interfaces.StateEstimator`, so
-``predict``/``update`` already have the shape a Kalman filter needs; here
-``predict`` is simply a no-op because the measurement is exact and
-instantaneous.
-
-Once sensing exists, ground truth must never reach a controller again: results
-from a controller reading exact state describe a system that cannot be built.
-"""
+"""Ground-truth state estimation."""
 
 from __future__ import annotations
 
@@ -25,7 +6,7 @@ from typing import Iterable, Optional, Sequence, Tuple
 
 from platoon.core.enums import DataSource
 from platoon.core.types import EgoState, RelativeState, V2VMessage
-from platoon.utils.geometry import longitudinal_projection, signed_lateral_offset
+from platoon.utils.geometry import signed_lateral_offset
 
 __all__ = ["GroundTruthEstimator"]
 
@@ -44,7 +25,7 @@ class GroundTruthEstimator:
         self._predecessor = predecessor
         self._last: Optional[Tuple[EgoState, RelativeState]] = None
 
-    # -- interface ---------------------------------------------------------- #
+    # interface
     def predict(self, dt: float) -> None:
         """No-op: the measurement is exact and available every tick."""
 
@@ -69,16 +50,18 @@ class GroundTruthEstimator:
         predecessor = self._predecessor.get_ground_truth(now)
         gap = self._ego.gap_to(self._predecessor)
 
-        # Range rate as the longitudinal component of the relative velocity,
-        # projected onto the ego's heading. Computing it analytically rather
-        # than by differencing successive gaps avoids injecting a one-tick
-        # delay and quantisation noise into the controller's damping term --
-        # which is exactly the term that would then need de-tuning to hide it.
-        relative_velocity = (
-            predecessor.velocity[0] - ego.velocity[0],
-            predecessor.velocity[1] - ego.velocity[1],
-        )
-        range_rate = longitudinal_projection(relative_velocity, ego.heading)
+        # Longitudinal range rate along the lane is the difference in scalar
+        # forward speeds. Projecting the predecessor's world velocity onto the
+        # follower's heading is only valid on a straight: on Town04's tight
+        # highway bend two equally fast trucks separated by one headway differ
+        # in heading by ~45 degrees. The projection then reports several m/s of
+        # false closing, commands needless braking, and opens a 40-60 m gap.
+        #
+        # This is the exact derivative of along-path separation for vehicles
+        # following the same lane. It is analytic (so it retains the no-delay,
+        # no-quantisation property) and remains zero for equal-speed vehicles
+        # through a curve.
+        range_rate = predecessor.speed - ego.speed
 
         relative = RelativeState(
             t=now,
@@ -98,7 +81,7 @@ class GroundTruthEstimator:
         self._last = (ego, relative)
         return ego, relative
 
-    # -- accessors ---------------------------------------------------------- #
+    # accessors
     @property
     def last(self) -> Optional[Tuple[EgoState, RelativeState]]:
         return self._last

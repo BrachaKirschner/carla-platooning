@@ -1,26 +1,4 @@
-"""Radar sensor wrapper.
-
-Radar is the primary gap sensor: it reports range and radial velocity
-natively, so no clustering or tracking front-end is needed to obtain the two
-quantities the controller actually consumes, and it degrades gracefully under
-the partial occlusion a cut-in produces.
-
-Sign convention
----------------
-``carla.RadarDetection.velocity`` is documented as "the velocity of the
-detected object towards the sensor", which does not unambiguously fix a sign,
-and the answer has differed between CARLA releases. The distinction is not
-cosmetic: range rate feeds the controller's derivative term, so a sign error
-turns damping into positive feedback and the platoon oscillates until it
-crashes. It would present as "the controller is badly tuned".
-
-Rather than assume, :class:`RadarSignConvention` **measures it**. While the
-ego is moving, most returns in a road scene are static infrastructure -- guard
-rails, signs, road surface -- whose radial velocity magnitude must equal the
-ego's own speed. The sign of the median return therefore reveals the
-convention directly, with no ground-truth access and no manual configuration.
-The result is logged and recorded in the run metadata.
-"""
+"""Radar sensor wrapper."""
 
 from __future__ import annotations
 
@@ -121,6 +99,13 @@ class RadarSignConvention:
 
     def range_rate(self, detection: RadarDetection) -> float:
         """Radial range rate of a detection, m/s. Negative means closing."""
+        # A sign hypothesis must never reach the derivative controller.  On
+        # CARLA 0.9.16 the documented hypothesis is reversed, and using it for
+        # the ~20 warm-up scans turns damping into positive feedback before the
+        # empirical resolver can correct it.  Zero temporarily removes the
+        # derivative measurement; it is conservative and cannot invert it.
+        if not self._resolved:
+            return 0.0
         return self._sign * detection.velocity
 
     @property

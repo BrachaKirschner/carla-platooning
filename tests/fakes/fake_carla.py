@@ -1,27 +1,5 @@
-"""An in-memory stand-in for the ``carla`` Python module.
-
-Implements exactly the subset of the CARLA API this project consumes, with
-enough fidelity to exercise the real code paths: synchronous ticking with a
-fixed timestep, blueprint filtering, lane-following waypoint queries, actor
-spawning with occupancy checks, batch destruction, and world-settings
-restoration.
-
-Why this is worth building rather than mocking ad hoc:
-
-* The whole Phase 0 stack -- connection, world setup, spawning, teardown,
-  determinism checks, telemetry -- is validated on any machine, with no
-  simulator and no GPU, in under a second.
-* Failure modes that are painful to reproduce against a real server (frame
-  skips, timestep divergence, occupied spawn points) can be *injected* on
-  demand, so the error-handling paths are actually tested rather than merely
-  written.
-
-The vehicle model is a first-order longitudinal integrator. It is not a
-substitute for CARLA's physics and is never used for results -- only to make
-the control-loop plumbing observable in tests.
-
-The road is a straight lane along +x at y=0, which is representative of the
-highway stretch the project targets.
+"""In-memory implementation of the CARLA API subset used by the tests. It checks
+integration logic but is not a substitute for CARLA physics.
 """
 
 from __future__ import annotations
@@ -32,9 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 __version__ = "0.9.15-fake"
 
-# --------------------------------------------------------------------------- #
 # Geometry primitives
-# --------------------------------------------------------------------------- #
 
 
 class Vector3D:
@@ -133,7 +109,8 @@ class LidarMeasurement:
     sensor's is documented. Building it this way, rather than exposing the
     points as a ready-made list, means :class:`platoon.sensors.lidar.LidarSensor`
     exercises the identical ``numpy.frombuffer`` parsing path here and against
-    the real simulator."""
+    the real simulator.
+    """
 
     def __init__(self, frame: int, timestamp: float, points) -> None:
         import array
@@ -217,9 +194,7 @@ class VehiclePhysicsControl:
         self.wheels = [WheelPhysicsControl() for _ in range(4)]
 
 
-# --------------------------------------------------------------------------- #
 # Blueprints
-# --------------------------------------------------------------------------- #
 class _Attribute:
     def __init__(self, value: str, recommended: Optional[List[str]] = None) -> None:
         self._value = value
@@ -303,9 +278,7 @@ class BlueprintLibrary:
         raise IndexError(f"blueprint not found: {blueprint_id}")
 
 
-# --------------------------------------------------------------------------- #
 # Map and waypoints
-# --------------------------------------------------------------------------- #
 #: Radius of the curved section of the test road, metres.
 #:
 #: A real highway sweeper is 400-800 m; 500 m at 22 m/s gives 0.044 rad/s of
@@ -319,22 +292,7 @@ ROAD_STRAIGHT_M = 220.0
 
 
 def road_pose(s: float) -> tuple:
-    """Pose at arc length ``s`` along the reference lane: ``(x, y, yaw_deg)``.
-
-    **The single most important change to this fake.** It previously modelled
-    one perfectly straight infinite lane, so across the entire test suite the
-    steering output, the road curvature and the cross-track error were
-    identically zero. Every lateral defect the project hit on real CARLA -- a
-    path hopping to a parallel lane, a search hint drifting out of a bounded
-    buffer, a guard that latched steering off -- was invisible by construction,
-    because a controller that never has to steer cannot steer wrongly.
-
-    The road is now straight for ``ROAD_STRAIGHT_M`` and then curves at a
-    constant radius. Parameterising by arc length keeps it exact and
-    deterministic: ``next``/``previous`` move along ``s``, so a step of
-    ``d`` metres advances exactly ``d`` metres of road however sharp the bend,
-    and curvature is analytic rather than sampled.
-    """
+    """Pose at arc length ``s`` along the reference lane: ``(x, y, yaw_deg)``."""
     if s <= ROAD_STRAIGHT_M:
         return s, 0.0, 0.0
     theta = (s - ROAD_STRAIGHT_M) / ROAD_RADIUS_M
@@ -345,58 +303,11 @@ def road_pose(s: float) -> tuple:
 
 
 def road_arc_length(x: float, y: float, hint: Optional[float] = None) -> float:
-    """Inverse of :func:`road_pose`: arc length nearest to ``(x, y)``.
-
-    Used to project an arbitrary position onto the road, which is what
-    ``Map.get_waypoint`` must do.
-
-    The bend is a circle, so position is periodic in arc length with period
-    ``2*pi*ROAD_RADIUS_M`` -- every lap returns to the same ``(x, y)``, and
-    ``atan2`` only ever recovers an angle modulo ``2*pi``. Clamping a negative
-    angle to zero (the previous behaviour) folded the entire far half of each
-    lap onto ``ROAD_STRAIGHT_M``: a vehicle a few metres past halfway around
-    was reported as having only just reached the bend, a discontinuity of
-    hundreds of metres in a single tick. Measured in ``run_phase4.py``: a
-    leader travelling the 200 s string-stability scenario passes that point at
-    ~81 s, and the resulting cross-track error (up to 999.9 m, the display
-    clamp) broke the lateral controller for the rest of the run.
-
-    Unwrapping the angle into ``[0, 2*pi)`` fixes that discontinuity but not
-    the underlying periodicity: a position exactly one full lap further on is
-    geometrically identical and cannot be told apart without more
-    information. ``hint`` -- the caller's own last known arc length -- breaks
-    the tie by choosing whichever lap number lands closest to it, exactly the
-    principle already used for the predecessor-trail search hint in
-    ``control/path.py``. Callers that drive forward in small per-tick steps
-    always have a hint close to the true value, so this is reliable in
-    practice though not exact for an arbitrary jump.
-
-    **Lap disambiguation only activates once a hint past one full lap proves
-    it is needed.** ``VehicleFactory`` resolves many unrelated one-off
-    locations while auto-selecting a spawn point (``get_spawn_points()``
-    never exceeds ``ROAD_STRAIGHT_M`` plus under two-thirds of a lap), and
-    ``Map._arc_hint`` is shared with whichever query ran last. Without this
-    guard, the hint left behind by scanning the far end of that range folded
-    the *next*, unrelated query for an earlier candidate onto the wrong lap --
-    reproduced directly: resolving spawn point 2 (s=100) right after a scan
-    that last touched s=1950 returned s=3241.6 (100 plus one full lap), which
-    placed the leader more than a lap away from the followers walked back from
-    the same nominal point. Every position below one lap is unambiguous on its
-    own (``atan2`` already unwraps to a full ``[0, 2*pi)`` turn), so no hint is
-    needed there at all; requiring the hint itself to already exceed one lap
-    before trusting it preserves genuine multi-lap continuity (a leader that
-    has actually driven around more than once) while leaving single-lap
-    one-off queries immune to whatever an unrelated caller queried last.
-    """
+    """Inverse of :func:`road_pose`: arc length nearest to ``(x, y)``."""
     if x <= ROAD_STRAIGHT_M and abs(y) < ROAD_RADIUS_M * 0.5:
-        # Not clamped to zero: the reference lane extends behind the road's
-        # nominal origin (down to -2000 m, per Waypoint.previous()), and a
-        # platoon spawned at the very first spawn point needs that lane to
-        # place its followers. Clamping here silently snapped every position
-        # behind the origin back onto it, so `previous()` measured zero
-        # progress on its very first step and `_measure_stretch` reported an
-        # unusable 0.0 m of lane behind spawn point 0 -- even though 2000 m of
-        # straight road was actually there.
+        # Not clamped to zero: the reference lane extends behind the road's nominal
+        # origin (down to -2000 m, per Waypoint.previous()), and a platoon spawned at
+        # the very first spawn point needs that lane to place its followers.
         candidate = x
     else:
         dx = x - ROAD_STRAIGHT_M
@@ -464,15 +375,9 @@ class Waypoint:
     #: junction, reproducing a map whose early spawn points are unusable.
     bend_below_x = None
 
-    #: Posted speed limit reported by ``get_landmarks_of_type``, km/h.
-    #:
-    #: ``None`` models a build or map that exposes no speed-limit landmarks at
-    #: all, which is the case the factory must rank neutrally rather than
-    #: treat as a failure. Otherwise waypoints with an x below
-    #: ``slow_limit_below_x`` report ``slow_limit_kmh`` and the rest report
-    #: ``fast_limit_kmh``, reproducing Town04, where the auto-selected spawn
-    #: point sat on a 30 km/h section while 90 km/h carriageway existed
-    #: elsewhere on the same map.
+    #: Posted speed limit reported by ``get_landmarks_of_type``, km/h. ``None`` models a
+    #: build or map that exposes no speed-limit landmarks at all, which is the case the
+    #: factory must rank neutrally rather than treat as a failure.
     speed_limits_available = False
     slow_limit_below_x = None
     slow_limit_kmh = 30.0
@@ -521,14 +426,7 @@ class Waypoint:
         return [Waypoint(new_x, self.transform.location.y, self.road_id, self.lane_id)]
 
     def next(self, distance: float) -> List["Waypoint"]:
-        """Successors ``distance`` metres ahead, along the road's arc length.
-
-        Returns the continuation in this lane first, then the ADJACENT lane.
-        Offering a parallel lane is deliberate: on a divided highway the
-        adjacent carriageway has identical heading, and a path builder that
-        selects on heading alone will happily hop into it. That defect reached
-        real CARLA precisely because this fake only ever returned one option.
-        """
+        """Successors ``distance`` metres ahead, along the road's arc length."""
         s = self.s + distance
         same = Waypoint(0.0, 0.0, self.road_id, self.lane_id, s=s)
         parallel = Waypoint(0.0, 0.0, self.road_id, self.lane_id - 1, s=s)
@@ -561,14 +459,9 @@ class Map:
         project_to_road: bool = True,
         lane_type: str = LaneType.Driving,
     ) -> Waypoint:
-        # Project onto the ROAD, which is straight then curved.
-        #
-        # This previously returned `Waypoint(location.x, 0.0)`, discarding the
-        # y coordinate entirely and treating x as arc length. That is only
-        # correct on a straight lane along +x, and it silently mis-projected
-        # every position on the curve: a point at arc length 500 m came back as
-        # 464 m, so the leader's lookahead target was computed from the wrong
-        # place on the road and could end up behind the vehicle.
+        # Project onto the ROAD, which is straight then curved. This previously returned
+        # `Waypoint(location.x, 0.0)`, discarding the y coordinate entirely and treating
+        # x as arc length.
         if project_to_road:
             arc = road_arc_length(float(location.x), float(location.y), hint=self._arc_hint)
             self._arc_hint = arc
@@ -576,9 +469,7 @@ class Map:
         return Waypoint(location.x, location.y)
 
 
-# --------------------------------------------------------------------------- #
 # Actors
-# --------------------------------------------------------------------------- #
 #: Whether to model CARLA's snapshot delay (see ``Actor.get_transform``).
 #: Exposed so a test can disable it deliberately; it is on by default because
 #: the real simulator behaves this way.
@@ -632,7 +523,7 @@ class Actor:
         #: arc-length projection; see :func:`road_arc_length`.
         self._arc_hint: Optional[float] = None
 
-    # -- state queries ------------------------------------------------------ #
+    # state queries
     def get_transform(self) -> Transform:
         if (
             _MODEL_SNAPSHOT_DELAY
@@ -659,7 +550,7 @@ class Actor:
     def get_angular_velocity(self) -> Vector3D:
         return self._angular_velocity
 
-    # -- actuation ---------------------------------------------------------- #
+    # actuation
     def apply_control(self, control: VehicleControl) -> None:
         if self._autopilot:
             # The caller is driving the pedals itself.
@@ -716,7 +607,7 @@ class Actor:
         self._world._remove_actor(self)
         return True
 
-    # -- integration -------------------------------------------------------- #
+    # integration
     #: Longitudinal coefficients. Deliberately DIFFERENT from the mapper's
     #: schema defaults so the feedforward model starts mismatched: the residual
     #: inner loop and the calibration script then have a real error to remove,
@@ -793,15 +684,10 @@ class Actor:
             self._angular_velocity = Vector3D(0.0, 0.0, 0.0)
             return
 
-        # --- lateral dynamics: kinematic bicycle model ----------------------
-        #
-        # The fake previously STORED the steer command and never applied it, so
-        # every vehicle travelled in a perfectly straight line whatever the
-        # controller asked for. Pure Pursuit could not be wrong because its
-        # output had no effect. This is why a lateral defect that stopped the
-        # platoon dead on Town04 passed 328 offline tests.
-        #
-        # delta = steer * max_steer_rad; yaw_rate = v * tan(delta) / wheelbase.
+        # lateral dynamics: kinematic bicycle model The fake previously STORED the steer
+        # command and never applied it, so every vehicle travelled in a perfectly
+        # straight line whatever the controller asked for. Pure Pursuit could not be
+        # wrong because its output had no effect.
         max_steer = 0.7
         wheelbase = 4.0
         delta = max(-1.0, min(1.0, self._control.steer)) * max_steer
@@ -899,24 +785,7 @@ class SensorActor(Actor):
 
 
 class FakeRadar(SensorActor):
-    """Ray-casting radar producing vehicle returns AND realistic clutter.
-
-    Clutter is the point. A radar model that returns only the predecessor makes
-    the association module untestable -- it would pass trivially while the real
-    failure (locking onto a guard rail on a curve) goes undetected. This model
-    therefore emits:
-
-      * multiple returns per vehicle, spread across its rear face, so the
-        clustering stage has something to cluster;
-      * continuous guard-rail returns down both lane edges, which are the
-        dominant static clutter on a highway and the exact objects a naive
-        "nearest return" heuristic locks onto through a bend;
-      * periodic overhead gantry returns, which a purely lateral gate admits.
-
-    Static returns are given the radial velocity a stationary object has
-    relative to a moving sensor, so the associator's ground-speed clutter
-    rejection is exercised on physically correct data.
-    """
+    """Ray-casting radar producing vehicle returns AND realistic clutter."""
 
     #: Longitudinal spacing of guard-rail posts, metres.
     RAIL_SPACING = 4.0
@@ -933,13 +802,9 @@ class FakeRadar(SensorActor):
     #: gives a negative value", the opposite of the naive guess.
     velocity_sign = -1.0
 
-    #: Measurement noise. A NOISELESS radar makes the whole estimation stack
-    #: untestable: the Kalman filter, the dropout handling and the RMS-error
-    #: criterion would all pass trivially while contributing nothing. These
-    #: magnitudes are representative of an automotive FMCW radar -- range is
-    #: measured precisely, radial velocity even more so via Doppler, and
-    #: azimuth is the weak axis, which is exactly why lateral gating is the
-    #: fragile stage rather than ranging.
+    #: Measurement noise. A NOISELESS radar makes the whole estimation stack untestable:
+    #: the Kalman filter, the dropout handling and the RMS-error criterion would all
+    #: pass trivially while contributing nothing.
     range_noise_std = 0.08          # m
     velocity_noise_std = 0.04       # m/s
     azimuth_noise_std = 0.006       # rad, ~0.35 deg
@@ -953,17 +818,9 @@ class FakeRadar(SensorActor):
             import hashlib
             import random
 
-            # Seeded from the PARENT'S ROLE, not the actor id: role names are
-            # assigned deterministically per platoon slot ("platoon_follower_1"),
-            # so the same vehicle gets the same noise stream in every run.
-            # Hashing with blake2b rather than hash() because the latter is
-            # salted per process and would reintroduce the very problem this
-            # avoids.
-            # Role AND the blueprint's noise_seed. Role alone made every
-            # repetition of an experiment draw the same noise, so repetitions
-            # measured nothing -- caught by a Phase 6 ablation reporting a
-            # +/-0.000 confidence interval. Role alone is still needed so the
-            # seed does not depend on actor ids, which are not stable.
+            # Seeded from the PARENT'S ROLE, not the actor id: role names are assigned
+            # deterministically per platoon slot ("platoon_follower_1"), so the same
+            # vehicle gets the same noise stream in every run.
             role = self.parent.attributes.get("role_name", "unknown")
             seed = self._attrs.get("noise_seed", "0")
             digest = hashlib.blake2b(
@@ -1018,7 +875,7 @@ class FakeRadar(SensorActor):
                                self.velocity_sign * radial)
             )
 
-        # --- vehicle returns ------------------------------------------------
+        # vehicle returns
         for actor in world.get_actors():
             if actor is self.parent or not actor.type_id.startswith("vehicle."):
                 continue
@@ -1035,7 +892,7 @@ class FakeRadar(SensorActor):
                 add(atf.location.x + ox, atf.location.y + oy,
                     atf.location.z + 1.0, av.x, av.y)
 
-        # --- static clutter -------------------------------------------------
+        # static clutter
         start = math.floor(tf.location.x / self.RAIL_SPACING) * self.RAIL_SPACING
         for i in range(int(max_range / self.RAIL_SPACING) + 2):
             x = start + i * self.RAIL_SPACING
@@ -1050,26 +907,7 @@ class FakeRadar(SensorActor):
 
 
 class FakeLidar(SensorActor):
-    """Ray-casting lidar producing vehicle rear-face points AND ground/rail clutter.
-
-    Mirrors :class:`FakeRadar`'s design intent for a different sensor: a
-    model returning only the predecessor's rear face would make the
-    height-band clutter gate untestable, since there would be nothing at the
-    wrong height to reject. This model therefore emits:
-
-      * a dense grid across each vehicle's rear face and sides, so the
-        clustering stage has a real cluster to find, not a single point;
-      * a road-surface plane, the clutter lidar sees in enormous volume and
-        radar's ground-speed rejection has no counterpart for -- height
-        gating exists specifically to reject this;
-      * guard-rail posts with real vertical extent, some of which sits above
-        the height gate, so lateral gating is still exercised as the actual
-        defence against them, exactly as it is for radar.
-
-    Points carry no velocity, matching the real sensor and forcing
-    :class:`~platoon.estimation.association.LidarTargetAssociator` to be
-    exercised on its own terms rather than on borrowed radar data.
-    """
+    """Ray-casting lidar producing vehicle rear-face points AND ground/rail clutter."""
 
     RAIL_SPACING = 4.0
     RAIL_OFFSET = 5.5
@@ -1129,7 +967,7 @@ class FakeLidar(SensorActor):
             right += rng.gauss(0.0, self.range_noise_std)
             points.append((forward, right, dz, 1.0))
 
-        # --- vehicle returns: a grid across the rear face and sides --------
+        # vehicle returns: a grid across the rear face and sides
         for actor in world.get_actors():
             if actor is self.parent or not actor.type_id.startswith("vehicle."):
                 continue
@@ -1147,7 +985,7 @@ class FakeLidar(SensorActor):
                     oy = -rear * math.sin(ayaw) + frac * half_w * math.cos(ayaw)
                     add(atf.location.x + ox, atf.location.y + oy, pz)
 
-        # --- road surface, the dominant static clutter ----------------------
+        # road surface, the dominant static clutter
         # The vehicle origin is assumed to sit at road level, which is this
         # fake's own convention for ground-vehicle actors throughout.
         ground_z = self.parent.get_transform().location.z
@@ -1158,7 +996,7 @@ class FakeLidar(SensorActor):
             for side in (-1.0, 0.0, 1.0):
                 add(gx, side * self.RAIL_OFFSET * 0.5, ground_z)
 
-        # --- guard rails, with real vertical extent --------------------------
+        # guard rails, with real vertical extent
         start = math.floor((tf.location.x - max_range) / self.RAIL_SPACING) * self.RAIL_SPACING
         n = int(2 * max_range / self.RAIL_SPACING) + 2
         for i in range(n):
@@ -1205,9 +1043,7 @@ _SENSOR_CLASSES = {
 }
 
 
-# --------------------------------------------------------------------------- #
 # World
-# --------------------------------------------------------------------------- #
 class WorldSettings:
     def __init__(self) -> None:
         self.synchronous_mode = False
@@ -1267,7 +1103,7 @@ class World:
     def _next_actor_id(self) -> int:
         return next(self._id_counter)
 
-    # -- settings ----------------------------------------------------------- #
+    # settings
     def get_settings(self) -> WorldSettings:
         return self._settings.copy()
 
@@ -1281,7 +1117,7 @@ class World:
     def get_weather(self) -> Any:
         return self._weather
 
-    # -- queries ------------------------------------------------------------ #
+    # queries
     def get_map(self) -> Map:
         return self._map
 
@@ -1300,7 +1136,7 @@ class World:
             delta *= 1.5
         return WorldSnapshot(Timestamp(self._frame, self._elapsed, delta))
 
-    # -- spawning ----------------------------------------------------------- #
+    # spawning
     def try_spawn_actor(
         self, blueprint: ActorBlueprint, transform: Transform, attach_to: Any = None
     ) -> Optional[Actor]:
@@ -1332,19 +1168,9 @@ class World:
         if actor in self._actors:
             self._actors.remove(actor)
 
-    # -- ticking ------------------------------------------------------------ #
+    # ticking
     def wait_for_tick(self, timeout: float = 10.0) -> "WorldSnapshot":
-        """Advance one frame in ASYNCHRONOUS mode.
-
-        Real CARLA ticks continuously on the server; the client blocks until
-        the next frame is published. This fake has no background thread, so
-        it advances one frame directly. The only production caller is
-        ``CarlaConnection._clean_leaked_actors``, which needs exactly this: a
-        frame boundary for a queued ``apply_batch_sync`` destruction to take
-        effect before the cleaned world is handed back. No prior test exercised
-        this path -- it has no offline coverage otherwise, since every other
-        caller ticks in synchronous mode.
-        """
+        """Advance one frame in ASYNCHRONOUS mode."""
         if self._settings.synchronous_mode:
             raise RuntimeError("wait_for_tick() is for asynchronous mode; use tick()")
         self._frame += 1
@@ -1370,9 +1196,7 @@ class World:
         return self._frame
 
 
-# --------------------------------------------------------------------------- #
 # Traffic manager, commands and client
-# --------------------------------------------------------------------------- #
 class TrafficManager:
     def __init__(self, port: int = 8000) -> None:
         self.port = port

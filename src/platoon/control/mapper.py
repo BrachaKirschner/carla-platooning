@@ -1,44 +1,5 @@
-"""Inversion of desired acceleration into CARLA pedal commands.
-
-This is the component most commonly skipped, and the reason gap control in
-CARLA projects usually oscillates. CARLA's throttle input is not proportional
-to acceleration: the relation is nonlinear, speed dependent (an engine is
-power limited, so available acceleration falls roughly as 1/v), and offset by
-drag and rolling resistance that grow with speed. A linear map
-``throttle = k * a_desired`` is therefore too weak at high speed and too strong
-at low speed, and no amount of outer-loop tuning fixes it -- the plant gain the
-outer loop sees changes by a factor of three across the speed range.
-
-The solution here has two parts.
-
-**A physically-motivated feedforward inverse.**
-
-    tractive(v) = min(a_max_0, specific_power / max(v, eps))   drivetrain limit
-    a_coast(v)  = -(roll_c0 + drag_c2 * v^2)                   resistance
-    a(u, v)     = a_coast(v) + u * tractive(v)                 throttle
-    a(b, v)     = a_coast(v) - b * brake_authority             brake
-
-Resistance is subtracted rather than folded into the full-throttle term, so
-the model has a genuine top speed -- the point where ``tractive(v)`` and the
-resistance cancel. Folding it in makes full throttle accelerate the vehicle
-without limit, which is both unphysical and unidentifiable from a sweep.
-
-Five coefficients, all with physical meaning, all analytically invertible, and
-all fittable from a throttle sweep by ``scripts/calibrate_throttle.py``.
-
-**A residual PI inner loop on acceleration error.** The model is never exact:
-grade, load, tyre state and CARLA's own gearbox all move the operating point.
-The inner loop absorbs the residual so the outer gap loop sees a plant that
-actually delivers the acceleration it asks for.
-
-Two smaller details that matter as much:
-
-* **Dead-band and hysteresis around the coast point.** Demanding exactly the
-  coasting deceleration otherwise makes the mapper alternate between a tiny
-  throttle and a tiny brake every tick.
-* **Filtering the measured acceleration.** CARLA's reported acceleration is
-  differentiated from physics and is noisy; feeding it raw to the inner loop
-  turns that noise into pedal chatter.
+"""Map desired acceleration to throttle and brake using a speed-dependent vehicle model and
+a residual PI correction.
 """
 
 from __future__ import annotations
@@ -59,15 +20,10 @@ __all__ = ["LongitudinalModel", "ControlMapper", "MapperDiagnostics"]
 
 _log = get_logger(__name__)
 
-#: Achieved/demanded deceleration ratio above which the brake model is judged
-#: to under-predict the vehicle's authority. Wide: the inner loop legitimately
-#: overshoots a little, and tyre grip varies with load and surface. Measured
-#: healthy tracking sits at 1.00-1.05; the fault this catches ran at 3.0-3.4.
+#: Report persistent braking above this achieved/demanded ratio.
 _BRAKE_OVERSHOOT_RATIO = 2.0
 
-#: Consecutive ticks of over-braking before it is reported. 0.4 s at 20 Hz --
-#: short, because the event it exists to catch lasted 0.6 s and still stopped
-#: a 4600 kg leader dead in the middle of an emergency-braking scenario.
+#: Consecutive over-braking ticks before a calibration warning.
 _BRAKE_OVERSHOOT_TICKS = 8
 
 #: Speed below which over-braking is expected rather than diagnostic: the
@@ -100,7 +56,7 @@ class LongitudinalModel:
     drag_c2: float = 0.0006
     brake_authority: float = 6.0
 
-    # -- forward ------------------------------------------------------------ #
+    # forward
     def tractive_max(self, speed: float) -> float:
         """Drivetrain acceleration available at full throttle, m/s^2.
 
@@ -136,7 +92,7 @@ class LongitudinalModel:
             return coast - brake * self.brake_authority
         return coast + throttle * self.tractive_max(speed)
 
-    # -- inverse ------------------------------------------------------------ #
+    # inverse
     def throttle_for(self, desired_accel: float, speed: float) -> float:
         """Throttle achieving ``desired_accel``, clamped to [0, 1]."""
         tractive = self.tractive_max(speed)
@@ -149,7 +105,7 @@ class LongitudinalModel:
         coast = self.accel_coast(speed)
         return max(0.0, min(1.0, (coast - desired_accel) / self.brake_authority))
 
-    # -- persistence -------------------------------------------------------- #
+    # persistence
     @classmethod
     def from_config(cls, config: MapperConfig) -> "LongitudinalModel":
         """Build from config, preferring a calibration file when present."""
@@ -249,17 +205,9 @@ class ControlMapper:
         self._last_request = 0.0
         self._diagnostics = MapperDiagnostics()
 
-    # -- interface ---------------------------------------------------------- #
+    # interface
     def _adapt(self, requested: float, measured: float, speed: float) -> None:
-        """Learn the ratio between requested and delivered acceleration.
-
-        One scalar, updated slowly. It captures the dominant calibration error
-        -- the vehicle being heavier or less powerful than the fit assumed --
-        without pretending to re-fit the whole model online.
-
-        Only meaningful while actually accelerating and not saturated in a way
-        that would bias the estimate, so both cases are excluded.
-        """
+        """Learn the ratio between requested and delivered acceleration."""
         cfg = self._cfg
         if not cfg.adaptive_gain:
             return
@@ -296,7 +244,7 @@ class ControlMapper:
         speed = max(ego.speed, 0.0)
         measured = self._filter_measured(ego.accel, dt)
 
-        # --- residual inner loop, in ACCELERATION units --------------------
+        # residual inner loop, in ACCELERATION units
         # The correction adjusts the acceleration *demand*, not the pedal
         # position. Correcting the pedal directly breaks continuity at the
         # throttle/brake crossover -- just above the coast point the throttle
@@ -306,23 +254,8 @@ class ControlMapper:
         correction = 0.0
         error = desired_accel - measured
         if self._cfg.use_inner_loop:
-            # Conditional integration. The clamp on ``correction`` bounds the
-            # output but does nothing to stop the integral accumulating, and
-            # this loop had no anti-windup at all -- unlike the Phase 1 PID,
-            # which has had it since it was written.
-            #
-            # The failure this causes is severe and was measured: a follower
-            # held at standstill behind a stopped predecessor has a persistent
-            # positive acceleration error it physically cannot resolve, so the
-            # correction ramps to the 1.5 m/s^2 clamp. When the brake finally
-            # releases, the mapper commands throttle 0.95 for a 0.43 m/s^2
-            # demand and the vehicle launches at 2.45 m/s^2 -- 5.6x the demand,
-            # and 27.3 m/s^3 of jerk.
-            #
-            # Integration is therefore suspended whenever the pedal is already
-            # saturated in the direction the error is pushing, and whenever the
-            # vehicle is stationary and being asked to accelerate: in both
-            # cases the error is not something more integral can fix.
+            # Do not integrate an error that a saturated or held vehicle cannot
+            # correct. This prevents a throttle surge when the hold ends.
             saturating = (
                 (error > 0.0 and self._last_saturated_high)
                 or (error < 0.0 and self._last_saturated_low)
@@ -333,12 +266,7 @@ class ControlMapper:
                 speed < self._cfg.standstill_speed and error > 0.0
             ) or self._holding
             if stalled:
-                # Bleed, do not merely freeze. Suspending integration protects
-                # against further windup but preserves whatever was already
-                # stored, and that stale value fires the instant the plant can
-                # respond: measured, a follower released its standstill hold
-                # with a 0.32 m/s^2 demand and launched at 2.31 m/s^2 because
-                # the integral from its approach was still loaded.
+                # Bleed stored error so it cannot fire when the hold releases.
                 self._integral *= 0.85
             elif not saturating:
                 self._integral += error * dt
@@ -361,7 +289,7 @@ class ControlMapper:
         if commanded_accel > 0.0:
             commanded_accel *= self._gain
 
-        # --- pedal selection ------------------------------------------------
+        # pedal selection
         # The inverse map is CONTINUOUS at the coast point: throttle_for and
         # brake_for both return exactly 0 there. A dead-band is therefore
         # unnecessary, and a non-zero one is harmful -- it pins realised
@@ -392,7 +320,20 @@ class ControlMapper:
             # wind up against a pedal that is not applied.
             self._integral *= 0.9
 
-        # --- standstill hold, with hysteresis -------------------------------
+        # The pedal inverse is the final saturation boundary.  The conditional
+        # integration above can only observe the previous tick's pedal, so a
+        # newly reached full-throttle boundary would otherwise store another
+        # tick of positive residual error and keep the pedal pinned after the
+        # outer controller has reduced its demand.  Bleed that current-tick
+        # windup immediately; this preserves the acceleration PID and only
+        # removes unrealisable actuator demand.
+        if self._cfg.use_inner_loop:
+            if throttle >= 0.999 and error > 0.0:
+                self._integral -= error * dt
+            elif brake >= 0.999 and error < 0.0:
+                self._integral -= error * dt
+            self._integral = max(-i_limit, min(i_limit, self._integral))
+        # standstill hold, with hysteresis
         # A stopped vehicle must hold the brake rather than creep on idle
         # torque. The latch is what makes it stable: releasing the moment the
         # demand turns positive, then re-applying the moment it turns negative,
@@ -438,15 +379,8 @@ class ControlMapper:
         self._last_saturated_high = throttle >= 0.999
         self._last_saturated_low = brake >= 0.999
 
-        # Detect an actuator model that cannot meet the demand.
-        #
-        # `throttle_for` inverts a FITTED model. If the real vehicle is heavier
-        # or less powerful than the fit, the inverse returns 1.0 and the demand
-        # is silently never met: the controller keeps asking, the throttle stays
-        # pinned, and the gap grows. Measured live on CARLA 0.9.16 with the
-        # shipped offline calibration, followers sat at full throttle for 58%
-        # and 62% of ticks and fell 190 m behind -- which looks exactly like a
-        # control failure and is not one.
+        # Detect an actuator model that cannot meet the demand. `throttle_for` inverts a
+        # FITTED model.
         if self._last_saturated_high and desired_accel > 0.05:
             self._starved += 1
             if self._starved > 100 and not self._starve_warned:
@@ -467,34 +401,9 @@ class ControlMapper:
         else:
             self._starved = 0
 
-        # The same fault on the BRAKE, in the opposite direction.
-        #
-        # The check above catches a model that promises more than the vehicle
-        # delivers. Nothing caught the mirror image -- a model that
-        # under-predicts brake authority, so the pedal it computes stops the
-        # vehicle far harder than asked. Measured on Town04/0.9.16 during
-        # phase5_emergency_brake: the leader tracked its commanded -4.0 m/s^2
-        # faithfully from 22 m/s down to 11 m/s (achieved/demanded 1.00-1.05),
-        # then below ~7 m/s the SAME model produced -12 to -13.6 m/s^2 from a
-        # SMALLER pedal (0.39), and the leader stopped dead 0.65 s early
-        # instead of levelling off at the 2.2 m/s its profile specified.
-        #
-        # That matters because the leader's deceleration is the scenario's
-        # input. Distorting it by 3x in the final second of an emergency stop
-        # changes what the followers were asked to survive, and nothing said
-        # so. Deliberately NOT a claim about whether the followers should have
-        # coped -- only that the input was not the one specified.
-        #
-        # Gated above `_BRAKE_CHECK_MIN_SPEED` because the standstill latch
-        # deliberately over-brakes near zero (see standstill_brake), and that
-        # is by design rather than mis-calibration.
-        # Only when the vehicle was actually driven by THIS mapper's pedals.
-        # The safety governor replaces them downstream (see FollowerAgent step
-        # 5), so on those ticks the measured deceleration is the governor's
-        # doing and the model is innocent. Blaming it fired this warning on two
-        # offline scenarios whose only fault was that the governor worked:
-        # -7.41 m/s^2 measured against a -1.91 m/s^2 demand the vehicle was
-        # never given.
+        # Detect a brake model that underestimates the vehicle's authority.
+        # Ignore low-speed standstill holding and downstream safety overrides,
+        # because their deceleration was not requested by this mapper.
         if self._override_blackout > 0:
             self._override_blackout -= 1
             self._over_braked = 0
@@ -526,7 +435,7 @@ class ControlMapper:
             self._over_braked = 0
         return ControlCommand.clamped(throttle=throttle, brake=brake, steer=steer)
 
-    # -- internals ---------------------------------------------------------- #
+    # internals
     def _filter_measured(self, measured: float, dt: float) -> float:
         if self._filtered_accel is None:
             self._filtered_accel = measured
@@ -536,7 +445,7 @@ class ControlMapper:
         self._filtered_accel += alpha * (measured - self._filtered_accel)
         return self._filtered_accel
 
-    # -- lifecycle ---------------------------------------------------------- #
+    # lifecycle
     def note_external_override(self, overridden: bool) -> None:
         """Record that something downstream replaced this mapper's pedals.
 
@@ -555,6 +464,15 @@ class ControlMapper:
         self._mode = "coast"
         self._last_saturated_high = False
         self._last_saturated_low = False
+        self._holding = False
+        self._hold_brake = 0.0
+        self._starved = 0
+        self._starve_warned = False
+        self._over_braked = 0
+        self._over_brake_warned = False
+        self._gain = 1.0
+        self._gain_logged = False
+        self._last_request = 0.0
         self._diagnostics = MapperDiagnostics()
 
     @property

@@ -1,16 +1,4 @@
-"""IMU wrapper.
-
-One correction matters here. CARLA's accelerometer reports **proper
-acceleration**, which includes the gravity reaction: a level, stationary
-vehicle reads about +9.81 m/s^2 on the body z axis, not zero. On a grade the
-component leaks into body x as ``g*sin(pitch)``.
-
-Feeding that straight into the longitudinal channel would give a stationary
-truck on a 5% grade an apparent 0.49 m/s^2 of acceleration -- comparable to
-the entire rolling resistance term the control mapper is trying to model, and
-biased in the direction that makes gap control worst. The wrapper removes the
-gravity projection using the vehicle's measured pitch.
-"""
+"""IMU wrapper."""
 
 from __future__ import annotations
 

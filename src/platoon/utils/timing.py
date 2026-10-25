@@ -1,18 +1,4 @@
-"""Wall-clock profiling of the control loop.
-
-The architecture separates two things the brief conflates: the simulation runs
-in *synchronous* mode (deterministic, not wall-clock real-time) so that the
-KPIs are reproducible, while real-time *feasibility* is argued separately from
-measured per-tick compute cost.
-
-This module supplies that measurement. The headline number for the report is
-the real-time factor: ``compute_time / fixed_delta_seconds``. A 95th-percentile
-value below 1.0 is evidence the pipeline would hold its deadline on this
-hardware.
-
-``perf_counter`` is used rather than ``time``: it is monotonic and unaffected
-by clock adjustments during a long batch run.
-"""
+"""Wall-clock profiling of the control loop."""
 
 from __future__ import annotations
 
@@ -91,7 +77,7 @@ class TickProfiler:
         if len(samples) < self._max_samples:
             samples.append(seconds)
 
-    # -- whole-tick timing -------------------------------------------------- #
+    # whole-tick timing
     def begin_tick(self) -> None:
         if self._enabled:
             self._tick_start = time.perf_counter()
@@ -111,7 +97,7 @@ class TickProfiler:
         """Duration of the most recently completed tick, for telemetry."""
         return self._last_tick_s
 
-    # -- reporting ---------------------------------------------------------- #
+    # reporting
     def stats(self, name: str) -> Optional[TimingStats]:
         samples = self._samples.get(name)
         if not samples:

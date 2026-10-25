@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Dependency-free test runner.
-
-``pytest tests/`` is the normal entry point. This runner exists so the suite
-can also be executed on a bare Python installation -- a lab machine, a marker's
-environment, or a CI image without the dev extras. It discovers ``test_*``
-functions in ``test_*.py`` modules and reports the same pass/fail summary.
-
-Usage:
-    python tests/run_tests.py [-v] [pattern]
-"""
+"""Dependency-free test runner."""
 
 from __future__ import annotations
 

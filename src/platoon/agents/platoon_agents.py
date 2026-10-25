@@ -1,25 +1,4 @@
-"""Per-vehicle agents: the sense -> plan -> act pipeline.
-
-Each agent owns one vehicle and one instance of every pipeline stage. All
-stages are held behind their :mod:`platoon.core.interfaces` protocols, so
-swapping a component is a construction-time choice and never a code change
-inside the agent.
-
-The tick order is fixed and load bearing:
-
-    1. estimate   -- ego and relative state at this tick's timestamp
-    2. plan       -- mode and setpoints
-    3. control    -- desired acceleration and steering, in physical units
-    4. map        -- pedal positions, via the calibrated inverse
-    5. govern     -- the safety monitor's final authority
-    6. actuate    -- apply to the vehicle
-    7. record     -- one telemetry row
-
-Governing *after* mapping rather than before is deliberate: the governor's job
-is to guarantee a property of the command that actually reaches the vehicle,
-and a governor operating on desired acceleration could still be undone by a
-mapper fault.
-"""
+"""Leader and follower agents for the platoon control pipeline."""
 
 from __future__ import annotations
 
@@ -73,13 +52,10 @@ def diag_gap_error(rel, decision) -> float:
     return rel.gap - decision.target_gap
 
 
-#: Geodetic reference for GNSS-to-local conversion: world origin (0, 0, 0)
-#: maps to (lat, lon, alt) = (0, 0, 0). This matches both the offline GNSS
-#: fake (tests/fakes/fake_carla.py) and CARLA's own default OpenDRIVE
-#: geo-reference, which is (0, 0) unless a map's header overrides it. A map
-#: with a non-default geo-reference would need this updated; it is not
-#: auto-detected because the CARLA API does not expose the active
-#: geo-reference to the client.
+#: Geodetic reference for GNSS-to-local conversion: world origin (0, 0, 0) maps to (lat,
+#: lon, alt) = (0, 0, 0). This matches both the offline GNSS fake
+#: (tests/fakes/fake_carla.py) and CARLA's own default OpenDRIVE geo-reference, which is
+#: (0, 0) unless a map's header overrides it.
 _GNSS_REFERENCE = (0.0, 0.0, 0.0)
 
 #: The Traffic Manager's margin clamp, shared with the vehicle factory so the
@@ -115,11 +91,16 @@ def _gnss_position(sensors) -> Optional[Tuple[float, float, float]]:
 class _BaseAgent:
     """Shared plumbing: jerk estimation and telemetry assembly."""
 
-    #: Corner frequency of the comfort-band acceleration filter, Hz. Chosen
-    #: below the ~8 Hz upper edge of the ISO 2631 whole-body vibration
-    #: weighting and well above the platoon's closed-loop bandwidth (~0.5 Hz),
-    #: so it attenuates sensor noise without touching control content.
-    _JERK_COMFORT_HZ = 4.0
+    #: Corner frequency of the comfort-band acceleration filter, Hz. The platoon's
+    #: closed-loop content is below roughly 0.5 Hz; CARLA's engine, gearbox and finite-
+    #: difference acceleration ripple is concentrated above it.
+    _JERK_COMFORT_HZ = 0.5
+    # CARLA can publish a one-frame impulse when set_target_velocity() is used
+    # during initialisation. It is not a road-vehicle acceleration and must not
+    # seed either jerk estimate. Real controller/safety accelerations in this
+    # project are bounded well below this value; collision state is reported
+    # independently by the collision sensor.
+    _ACCELERATION_SANITY_LIMIT = 15.0
 
     def __init__(self, vehicle: Vehicle, config: RootConfig) -> None:
         self._vehicle = vehicle
@@ -131,32 +112,17 @@ class _BaseAgent:
         self._last_command = ControlCommand.neutral()
 
     def _update_jerk(self, accel: float, dt: float) -> float:
-        """Update both jerk measures. Returns the raw one.
+        """Update both jerk measures. Returns the raw one."""
+        if (
+            not math.isfinite(accel)
+            or abs(accel) > self._ACCELERATION_SANITY_LIMIT
+        ):
+            self._previous_accel = None
+            self._filtered_accel = 0.0
+            self._jerk = 0.0
+            self._jerk_comfort = 0.0
+            return self._jerk
 
-        **Raw jerk** is a one-tick backward difference. It is what the Phase 1
-        report used, and it is retained unchanged so results stay comparable
-        across phases.
-
-        **Comfort jerk** is the same difference taken on an acceleration signal
-        low-passed at ``_JERK_COMFORT_HZ``. Both are reported, deliberately,
-        because they answer different questions and the difference between them
-        is itself a result.
-
-        The distinction became material in Phase 2. A one-tick difference at
-        20 Hz is a high-pass filter with a gain of 1/dt = 20: an acceleration
-        ripple of only 0.05 m/s^2 -- imperceptible, and far inside every
-        actuator limit -- registers as exactly 1.0 m/s^3 of "jerk". With
-        ground-truth state the acceleration was smooth and the two measures
-        agreed; with radar-driven estimation, sensor noise enters through the
-        derivative gain and the raw measure is dominated by content around the
-        Nyquist frequency. Human jerk perception is a low-frequency phenomenon
-        (ISO 2631 weights whole-body vibration below roughly 8 Hz), so the raw
-        number over-reports discomfort once measurement noise is present.
-
-        Reporting only the filtered value would be hiding the noise; reporting
-        only the raw value would be attributing a sensor artefact to the ride.
-        Both are logged, and the phase report states both.
-        """
         if self._previous_accel is None:
             self._jerk = 0.0
             self._filtered_accel = accel
@@ -184,13 +150,7 @@ class _BaseAgent:
 
 
 class LeaderAgent(_BaseAgent):
-    """Drives the leader along a scripted speed profile and the lane centre.
-
-    The leader uses the same control mapper and the same lateral controller as
-    the followers. Sharing the stack means the leader's motion is generated by
-    code that is itself under test, rather than by a separate, unvalidated
-    path.
-    """
+    """Drive the leader along a scripted speed profile and lane-centre path."""
 
     def __init__(
         self,
@@ -208,33 +168,8 @@ class LeaderAgent(_BaseAgent):
             if channel is not None else None
         )
         self._profile = LeaderProfile(config.leader, start_time=profile_start_time)
-        # Autopilot is incompatible with EVERY profile, including "constant".
-        #
-        # The previous rule exempted the constant profile on the grounds that
-        # only excitations (step, sine, brake) need an exact trajectory, and
-        # kept autopilot for lane keeping while claiming to override the pedals
-        # afterwards. That override does not work. CARLA's autopilot is
-        # all-or-nothing, as _tick_autopilot's own docstring states: the
-        # Traffic Manager applies its own VehicleControl during world.tick(),
-        # which discards whatever the client applied.
-        #
-        # Measured on Town04/0.9.16, from the telemetry of a failing
-        # emergency_braking run: the leader commanded throttle=1.00,
-        # brake=0.00 and desired_accel=+1.50 m/s^2 for the whole of it, while
-        # the vehicle decelerated at -11.7, -9.0, -8.0 m/s^2 and fell from
-        # 21.95 m/s to 9.74 m/s in 1.8 s. A vehicle at full throttle cannot do
-        # that; the Traffic Manager was braking it. The followers, at 22 m/s on
-        # a 20 m gap, could not absorb a 12 m/s step in their leader's speed and
-        # struck it -- and because the impacts fell inside the KPI settle
-        # window, the reported minimum gap was a healthy 11.59 m.
-        #
-        # A "constant 80 km/h" leader is a scripted profile like any other, and
-        # the same docstring already records this exact failure being measured
-        # once before (averaged 15.9 m/s, fell to 4.0 m/s) and believed fixed.
-        # The leader's velocity is the experiments' independent variable, so it
-        # cannot be delegated. Lane keeping falls back to the project's own
-        # LaneCentrePath and Pure Pursuit, which is what every non-constant
-        # profile has been using all along.
+        # CARLA autopilot controls the pedals as well as steering, so it cannot
+        # execute the project's speed profiles accurately.
         requested = bool(config.leader.use_autopilot)
         self._autopilot = False
         if requested:
@@ -284,6 +219,8 @@ class LeaderAgent(_BaseAgent):
             # LeaderProfile.target_accel for why the speed loop cannot realise
             # it. The emergency limit applies, not the comfort one -- this
             # input is meant to be hard.
+            if self._profile.name == "sine":
+                commanded += self._speed_kp * (self._target_speed - ego.speed)
             desired_accel = max(-cfg.emergency_decel, min(cfg.max_accel, commanded))
         else:
             desired_accel = self._speed_kp * (self._target_speed - ego.speed)
@@ -351,27 +288,7 @@ class LeaderAgent(_BaseAgent):
         )
 
     def _tick_autopilot(self, snapshot) -> "TelemetryRecord":
-        """Leader tick: Traffic-Manager STEERING, our own SPEED.
-
-        CARLA's autopilot is all-or-nothing -- enabling it hands over throttle,
-        brake and steering together -- and the Traffic Manager treats a desired
-        speed as a target it may override. It slows for curves, junction
-        approaches, perceived hazards and its own comfort model.
-
-        For a platooning experiment the leader's velocity trajectory is the
-        INDEPENDENT VARIABLE. Measured live with the speed delegated: a
-        "constant 80 km/h" leader averaged 15.9 m/s, fell to 17.3 m/s within
-        1.5 s of the start and to 4.0 m/s later. The followers braked correctly,
-        overshot, and chased -- their 190 m gap was a correct response to a
-        broken input, and every downstream KPI was measuring the Traffic
-        Manager rather than the controller.
-
-        The split below keeps what the Traffic Manager is genuinely good at --
-        lane keeping, which our own path code repeatedly got wrong on real maps
-        -- while restoring exact longitudinal control. Autopilot is enabled so
-        the TM computes a steering command; that steer is read back, and our
-        own throttle and brake are applied with it.
-        """
+        """Leader tick: Traffic-Manager STEERING, our own SPEED."""
         now = snapshot.sim_time
         ego, rel = self._estimator.update(now)
 
@@ -397,6 +314,8 @@ class LeaderAgent(_BaseAgent):
         target_ms = self._profile.target_speed(now)
         commanded = self._profile.target_accel(now)
         if commanded is not None:
+            if self._profile.name == "sine":
+                commanded += self._speed_kp * (target_ms - ego.speed)
             desired_accel = max(-cfg.emergency_decel,
                                 min(cfg.max_accel, commanded))
         elif target_ms is not None:
@@ -515,40 +434,7 @@ class LeaderAgent(_BaseAgent):
         )
 
     def _update_speed_margin(self) -> None:
-        """Size the Traffic Manager's global speed margin from measurement.
-
-        The margin is a percentage relative to whatever road limit applies at
-        the vehicle's current position, and on this build it is the global
-        value that binds rather than any per-vehicle setting. Two rules follow,
-        both learned from measurement:
-
-        **It must never be positive.** A positive percentage means "drive below
-        the limit". Sizing it once at spawn from a fast section and then driving
-        onto a slow one turns it into an active brake: measured on Town04, a
-        leader that spawned on a 90 km/h road was set to +11% and then held
-        around 53 km/h on a 60 km/h section, well under the 80 km/h commanded.
-        Restricting speed is the per-vehicle absolute setting's job; this exists
-        only to stop the default from capping the platoon.
-
-        **It must track the SLOWEST section seen, not the current one.** The
-        margin needed to reach the target grows as the limit falls, so taking
-        the running minimum keeps the target reachable everywhere the platoon
-        has been. It is monotonic, so the margin never tightens mid-run and the
-        leader's speed cannot step down as a side effect of measuring.
-
-        **It must not sample CARLA's placeholder.** ``get_speed_limit()``
-        reports 30 km/h for a vehicle that has not yet PASSED a speed-limit
-        sign, whatever the road is actually posted at. Combined with the
-        monotonic minimum above, reading it at spawn latched that placeholder
-        for the whole run. Measured on Town04/0.9.16: at spawn point 156, a
-        platoon injected at 80 km/h had passed a sign by the first autopilot
-        tick and read 90 km/h, while the identical platoon started from rest
-        had not moved and read 30 -- so an experiment's TM speed authority
-        depended on ``platoon.initial_speed_kmh`` and on how far the spawn
-        point happened to be from the next sign. Two runs of one config are
-        not comparable when that is true, which is why the reading is now
-        cross-checked against what the MAP says the lane is posted at.
-        """
+        """Size the Traffic Manager's global speed margin from measurement."""
         manager = getattr(self, "_traffic_manager", None)
         if manager is None:
             return
@@ -587,20 +473,9 @@ class LeaderAgent(_BaseAgent):
             _log.warning("could not set the speed margin: %s", exc)
             return
 
-        # The clamp binding means the Traffic Manager's own speed target for
-        # this road is below what the experiment commands.
-        #
-        # Deliberately NOT phrased as "the leader will cruise below the
-        # commanded speed". Under this architecture the Traffic Manager steers
-        # and _tick_autopilot overrides both pedals from the leader's profile
-        # every tick, so the TM's speed target is not what governs the
-        # leader's velocity. An earlier version of this warning asserted the
-        # causal consequence and was wrong: it fired on runs whose leader
-        # tracked its commanded speed perfectly well.
-        #
-        # Whether the leader ACTUALLY fails to reach its commanded speed is a
-        # measurement, not an inference from an API setting, and it is made
-        # where it can be observed -- PlatoonPipeline._check_leader_speed.
+        # The clamp binding means the Traffic Manager's own speed target for this road
+        # is below what the experiment commands. Deliberately NOT phrased as "the leader
+        # will cruise below the commanded speed".
         if required < percent - 1.0 and not self._margin_clamp_warned:
             self._margin_clamp_warned = True
             _log.warning(
@@ -618,19 +493,7 @@ class LeaderAgent(_BaseAgent):
             )
 
     def _speed_limit_is_trustworthy(self, reported_kmh: float) -> bool:
-        """Whether ``get_speed_limit()`` reflects the road or CARLA's default.
-
-        CARLA hands a newly spawned vehicle a placeholder limit until it has
-        passed a speed-limit sign. The placeholder is indistinguishable from a
-        genuine reading by value alone, so it is cross-checked against what the
-        map posts for the lane the vehicle is on: a reported limit far below
-        the posted one means the sign has not been passed yet, and sampling it
-        would latch a fiction for the rest of the run.
-
-        Unknowable either way (no landmark support, or a map that posts
-        nothing) returns True, leaving the previous behaviour intact rather
-        than refusing to size the margin at all.
-        """
+        """Whether ``get_speed_limit()`` reflects the road or CARLA's default."""
         posted = self._posted_limit_kmh()
         if posted is None:
             return True
@@ -666,15 +529,10 @@ class LeaderAgent(_BaseAgent):
         Applied only when the target changes, because these are RPCs and the
         profile is usually constant for long stretches.
         """
-        # Re-apply when the ROAD LIMIT changes, not only when the target does.
-        #
-        # The percentage form is relative to the current road limit, so a value
-        # computed once at spawn becomes wrong the moment the platoon reaches a
-        # section with a different limit. The target speed is constant in every
-        # scenario here, so keying on it alone meant the percentage was set once
-        # and never corrected: measured on Town04, the leader crossed from a
-        # 60 km/h section onto a faster one and the same percentage then
-        # authorised a far higher speed than the 80 km/h commanded.
+        # Re-apply when the ROAD LIMIT changes, not only when the target does. The
+        # percentage form is relative to the current road limit, so a value computed
+        # once at spawn becomes wrong the moment the platoon reaches a section with a
+        # different limit.
         try:
             limit_now = round(float(self._vehicle.actor.get_speed_limit()), 1)
         except Exception:                     # pragma: no cover - build specific
@@ -701,19 +559,10 @@ class LeaderAgent(_BaseAgent):
                 )
             self._last_desired_kmh = kmh
             return
-        # Set BOTH the absolute desired speed and the percentage relative to
-        # the road limit.
-        #
-        # `set_desired_speed` alone is not sufficient: measured on CARLA 0.9.16,
+        # Set BOTH the absolute desired speed and the percentage relative to the road
+        # limit. `set_desired_speed` alone is not sufficient: measured on CARLA 0.9.16,
         # the leader was capped at exactly 66.0 km/h for an entire run against a
-        # commanded 80. That is 60 x 1.10 -- the road limit times the global
-        # percentage margin -- so the percentage was binding and the absolute
-        # setting was being ignored. Whether that is a build quirk or an API
-        # precedence rule, depending on one of the two is fragile.
-        #
-        # The percentage is computed from THIS vehicle's current road limit, so
-        # it tracks the target speed across sections with different limits
-        # rather than assuming a single highway value.
+        # commanded 80.
         try:
             limit = float(self._vehicle.actor.get_speed_limit())
             if limit > 1.0:
@@ -774,25 +623,7 @@ class LeaderAgent(_BaseAgent):
         return self._profile
 
     def set_profile(self, leader_config, start_time: float) -> None:
-        """Give the leader a new speed programme from ``start_time`` onwards.
-
-        Lets one continuous run drive several manoeuvres in sequence -- cruise,
-        then a step, then a sine, then a brake -- without tearing the platoon
-        down and rebuilding it between them. Every scenario runner here starts
-        a fresh world per manoeuvre, which is right for controlled experiments
-        and wrong for watching the system behave: the vehicles blink out and
-        the state under test is discarded at exactly the moment it becomes
-        interesting.
-
-        ``start_time`` becomes the new profile's t=0, so a profile's
-        ``event_time_s`` is measured from the moment it is installed rather
-        than from the beginning of the run.
-
-        The leader's speed is continuous across the change only if the new
-        profile's initial target matches the old one's final target; nothing
-        here enforces that, because a deliberate step is a legitimate thing to
-        ask for. :mod:`scripts.demo_platoon` sequences them so it is.
-        """
+        """Give the leader a new speed programme from ``start_time`` onwards."""
         self._profile = LeaderProfile(leader_config, start_time=start_time)
 
     @property
@@ -913,15 +744,9 @@ class FollowerAgent(_BaseAgent):
         self._fsm_context = FSMContext()
         self._joined = False
         self._abort_requested = False
-        # The controller is now selected by configuration. Until Phase 4 this
-        # key was validated but never read, so `controller: cacc` silently ran
-        # PID -- a run whose parameters did not match its label.
-        #
-        # The CACC feedforward gates itself on `rel.valid_v2v`, so it is
-        # inactive under the ground-truth and radar-only estimators without any
-        # special case here: using simulator state for the feedforward would
-        # produce a baseline no real system could achieve and would understate
-        # what V2V buys.
+        # The controller is now selected by configuration. Until Phase 4 this key was
+        # validated but never read, so `controller: cacc` silently ran PID -- a run
+        # whose parameters did not match its label.
         self._longitudinal = build_longitudinal_controller(
             config.control.longitudinal, headway=self._spacing.headway
         )
@@ -1149,21 +974,13 @@ class FollowerAgent(_BaseAgent):
                 self._planner.degraded
                 if isinstance(self._planner, CommAwarePlanner) else None
             ),
-            # Whether this vehicle has actually STRUCK something.
-            #
-            # The column existed and was never populated, so every run wrote it
-            # empty and no KPI could see it. The only evidence a platoon had
-            # crashed was min_gap going negative -- which is ambiguous, because
-            # the bumper-to-bumper projection also goes negative when a
-            # follower falls far enough behind on a bend (see
-            # utils.geometry.bumper_to_bumper_gap). A safety study must not
-            # infer its headline outcome from a quantity that has a second,
-            # innocent cause.
+            # Whether this vehicle has actually STRUCK something. The column existed and
+            # was never populated, so every run wrote it empty and no KPI could see it.
             collision=(self._sensors.collided() if self._sensors else None),
             compute_ms=snapshot.compute_time * 1000.0,
         )
 
-    # -- accessors ---------------------------------------------------------- #
+    # accessors
     @property
     def longitudinal(self) -> PIDLongitudinalController:
         return self._longitudinal

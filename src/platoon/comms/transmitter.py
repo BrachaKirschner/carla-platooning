@@ -1,41 +1,4 @@
-"""Cooperative awareness message transmission.
-
-Each vehicle broadcasts its kinematic state at ``v2v.send_rate_hz``. The
-payload mirrors an ETSI CAM / SAE J2735 BSM reduced to the fields the
-controller actually consumes; the field that justifies the whole subsystem is
-``accel``, because the predecessor's acceleration is the feedforward term that
-makes short-headway following string stable and is the one quantity radar
-cannot supply.
-
-Transmission is decoupled from the simulation tick, and the resulting
-information age is larger than it first appears. At 20 Hz simulation, 10 Hz
-transmission and 50 ms latency: a message sent at ``t`` arrives at ``t+50ms``
-and is the freshest available until its successor arrives at ``t+150ms``. The
-receiver therefore acts on information aged **50-150 ms, mean 100 ms** -- twice
-the transit delay, because the sampling interval contributes as much as the
-channel does.
-
-(Measured over a 60 s run: mean 99.1 ms, max 150.0 ms, matching the analysis
-exactly. Halving the send rate would double the sampling contribution while
-leaving latency untouched, which is why send rate and latency must be swept as
-separate axes in Phase 6 rather than collapsed into one "link quality" number.)
-
-At 22 m/s, 100 ms is 2.2 m of travel. Treating a received message as describing
-*now* therefore introduces a systematic error, which is precisely what the
-fusion layer's extrapolation exists to remove.
-
-Topology is configurable because it changes the information structure of the
-platoon, not merely its bandwidth:
-
-* ``predecessor`` — each vehicle hears only the one ahead. Disturbances
-  propagate strictly down the string.
-* ``leader`` — every vehicle hears the leader. A braking event reaches the
-  tail immediately rather than being relayed, which is the strongest
-  configuration for string stability but fails completely if the leader's link
-  fails.
-* ``leader_predecessor`` — both. The default: it degrades to sensor-only
-  following if either link drops, rather than to nothing.
-"""
+"""Cooperative awareness message transmission."""
 
 from __future__ import annotations
 
@@ -120,18 +83,7 @@ class V2VTransmitter:
         mode: BehaviorMode = BehaviorMode.PLATOON_FOLLOW,
         gnss_position: Optional[Tuple[float, float, float]] = None,
     ) -> V2VMessage:
-        """Construct the message describing ``ego`` at ``now``.
-
-        Args:
-            gnss_position: The sender's own GNSS-derived position, when a fix
-                is available. Real V2V position comes from the sender's own
-                receiver, not from an oracle, and the receiver's fix error and
-                the sender's are genuinely independent -- which is what makes
-                this field useful as a cross-check against the (radar- or
-                lidar-derived) gap elsewhere in the pipeline, rather than
-                circular. Falls back to ground truth when no fix is
-                available, e.g. GNSS disabled or not yet warmed up.
-        """
+        """Construct the message describing ``ego`` at ``now``."""
         message = V2VMessage(
             sender_id=self._vehicle_id,
             platoon_id=self._platoon_id,

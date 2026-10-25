@@ -1,36 +1,4 @@
-"""Hysteresis and dwell latching.
-
-By the end of Phase 5 the same construction had been written by hand in six
-places — the DEGRADED headway switch, the safety governor's release, the FSM's
-`EMERGENCY_BRAKE`, `ABORT`-on-no-target and `GAP_CLOSING` guards, and the
-mapper's standstill hold. Every one of them was written *after* measuring an
-oscillation that the missing hysteresis had caused, which is a reliable signal
-that the mechanism belongs in one tested place rather than being rediscovered
-each time.
-
-The recurring problem
----------------------
-A state whose own action changes the quantity its guard tests will oscillate
-under a single threshold. Braking raises TTC, so an emergency state that exits
-at its entry threshold re-enters immediately. Closing a gap reduces the gap, so
-a gap-closing state exits and re-enters at the same boundary. The period of the
-oscillation is whatever dwell the state happens to have, and the vehicle chases
-a setpoint moving at that rate.
-
-Two independent guards are needed and they solve different problems:
-
-* :class:`Hysteresis` — asymmetric thresholds. Entering and leaving require
-  *different* values of the tested quantity, so the state's own effect cannot
-  put it straight back across the boundary.
-* :class:`DwellLatch` — asymmetric *time*. A condition must persist before it
-  is believed, and once acted on the response is held for a minimum period.
-  This rejects transients rather than boundary effects, and the two dwell times
-  are deliberately independent because the risks usually are: entering a
-  conservative state should be quick, leaving it should not.
-
-Both are pure state machines over scalars, with no dependency on the rest of
-the project, so they are cheap to test exhaustively.
-"""
+"""Hysteresis and dwell latching."""
 
 from __future__ import annotations
 
@@ -40,19 +8,7 @@ __all__ = ["Hysteresis", "DwellLatch"]
 
 
 class Hysteresis:
-    """A latching threshold comparator with distinct entry and exit levels.
-
-    ``active`` becomes true when the observed value crosses ``enter`` and stays
-    true until it crosses ``exit_``. The direction is inferred from the two
-    levels, so the same class serves "trips when the value falls" (TTC, gap)
-    and "trips when the value rises" (error magnitude, staleness).
-
-    Example — the FSM's emergency guard, which trips when TTC falls below 1.5 s
-    and recovers only once it exceeds 3.0 s::
-
-        guard = Hysteresis(enter=1.5, exit_=3.0)
-        guard.update(ttc)
-    """
+    """A latching threshold comparator with distinct entry and exit levels."""
 
     __slots__ = ("_enter", "_exit", "_falling", "_active")
 
@@ -98,18 +54,7 @@ class Hysteresis:
 
 
 class DwellLatch:
-    """A condition that must persist to engage, and is held once engaged.
-
-    Rejects transients in both directions, with independent dwell times because
-    the risks are usually asymmetric. The V2V fallback is the canonical case:
-    losing the link should widen the gap quickly (0.5 s), but closing it back
-    up should require sustained health (3.0 s), because reopening a gap is
-    cheap and safe while closing one is neither.
-
-    Time is supplied by the caller rather than read from a clock, so the latch
-    is deterministic and testable, and works identically in a simulation whose
-    time does not advance at wall-clock rate.
-    """
+    """A condition that must persist to engage, and is held once engaged."""
 
     __slots__ = ("_engage_after", "_release_after", "_active",
                  "_true_since", "_false_since")

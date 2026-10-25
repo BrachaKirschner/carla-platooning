@@ -1,36 +1,5 @@
 #!/usr/bin/env python3
-"""One continuous platoon run, narrated -- the presentation view of the project.
-
-This is not a test. ``scripts/carla_full_diagnostic.py`` is the test: it proves
-every component works by exercising each in isolation, which means seventeen
-separate worlds, seventeen spawns and seventeen teardowns. That is the right
-shape for verification and the wrong shape for watching.
-
-Here the platoon is spawned **once** and driven through the project's whole
-story without interruption:
-
-    1. Formation        the platoon forms up and closes to its policy gap
-    2. Steady cruise    the baseline: how tightly the gap is actually held
-    3. Leader step      a disturbance enters the string and propagates
-    4. Sine excitation  the string-stability measurement, |Gamma| at 0.067 Hz
-    5. V2V blackout     the link drops; the platoon widens its headway
-    6. Cut-in           a foreign vehicle takes the gap ahead of follower 1
-    7. Emergency brake  the leader brakes at 4 m/s^2 from cruise
-
-Each act flows into the next on the same vehicles, in the same world, on one
-clock. Nothing is destroyed or re-created between them, so the state the
-previous act ended in is the state the next act begins from -- which is the
-whole point, and is exactly what a per-scenario runner throws away.
-
-Every number reported below is measured from the same telemetry stream the
-production pipeline writes; this script adds narration and a report, and
-computes no dynamics of its own.
-
-Usage:
-    python scripts/demo_platoon.py --offline          # rehearse, no simulator
-    python scripts/demo_platoon.py                    # against a live CARLA
-    python scripts/demo_platoon.py --quick            # ~half the duration
-"""
+"""One continuous platoon run, narrated -- the presentation view of the project."""
 
 from __future__ import annotations
 
@@ -78,9 +47,7 @@ _SINE_HZ = 1.0 / 15.0
 _STATUS_EVERY_S = 0.25
 
 
-# --------------------------------------------------------------------------- #
 # Acts
-# --------------------------------------------------------------------------- #
 @dataclass
 class Act:
     """One continuous segment of the run."""
@@ -162,7 +129,7 @@ class Demo:
         self._last_status = -1e9
         self._t0 = 0.0
 
-    # -- act transitions ---------------------------------------------------- #
+    # act transitions
     # Each installs a new leader programme on the SAME leader; nothing is
     # respawned. Speeds are chosen so consecutive acts join continuously.
     def _leader(self, **over):
@@ -213,7 +180,7 @@ class Demo:
                          event_time_s=6.0), now
         )
 
-    # -- narration ---------------------------------------------------------- #
+    # narration
     def _banner(self, index: int, act: Act) -> None:
         print(f"\n{BOLD}{CYAN}Act {index}/{len(self.acts)}  {act.title}{RESET}")
         print(f"{DIM}  t = {act.started_at - self._t0:5.1f}s .. "
@@ -221,13 +188,7 @@ class Demo:
         print(f"{DIM}  watch: {act.watch}{RESET}")
 
     def _status(self, now: float, act: Act, records: Sequence[TelemetryRecord]) -> None:
-        """One updating line, in place, while the act plays.
-
-        Rewritten with a carriage return on a terminal and printed sparsely
-        otherwise. Piping the output turns every refresh into a separate line,
-        which buries the narration under thousands of rows -- the transcript a
-        marker reads should look like the screen a presenter showed.
-        """
+        """One updating line, in place, while the act plays."""
         interval = _STATUS_EVERY_S if self._tty else _STATUS_EVERY_S * 20
         if now - self._last_status < interval:
             return
@@ -255,7 +216,7 @@ class Demo:
             sys.stdout.write("\r" + " " * self._status_width + "\r")
             sys.stdout.flush()
 
-    # -- measurement -------------------------------------------------------- #
+    # measurement
     @staticmethod
     def _measure(act: Act) -> ActReport:
         rows = [r for r in act.records if r.platoon_index > 0]
@@ -300,7 +261,7 @@ class Demo:
         return (f"error amplitude along the string   {amplitudes}\n"
                 f"      mean gain |Gamma| = {result.mean_gain:.3f}  -> {verdict}")
 
-    # -- the run ------------------------------------------------------------ #
+    # the run
     def run(self) -> int:
         total = sum(a.duration_s for a in self.acts)
         manager = self._load_config(total)
@@ -330,7 +291,7 @@ class Demo:
                 v.id: attach_sensors(sim.world, sim._registry, v,
                                      self.config.sensors,
                                      noise_seed=sim.seeds.seed_for("radar_noise"))
-                for v in sim.vehicles[1:]
+                for v in sim.vehicles
             }
             sim.tick()
             self._t0 = sim.clock.sim_time
@@ -405,7 +366,7 @@ class Demo:
             if summary:
                 print(f"  {BOLD}->{RESET} {summary}")
 
-    # -- report ------------------------------------------------------------- #
+    # report
     def _judged(self) -> List[ActReport]:
         """Acts the KPIs are judged on.
 
@@ -467,15 +428,9 @@ class Demo:
         mark = f"{GREEN}PASS{RESET}" if ok else f"{RED}FAIL{RESET}"
         print(f"  [{mark}] {name:<40s} {DIM}{detail}{RESET}")
 
-    # -- configuration ------------------------------------------------------ #
+    # configuration
     def _load_config(self, total_s: float):
-        """The project's own Phase 5 configuration, not a bespoke one.
-
-        Deliberately not a new scenario file: the point of a demonstration is
-        that it runs what the project actually ships. Only the platoon size,
-        the starting speed and the duration are overridden, and all three are
-        properties of the presentation rather than of the control design.
-        """
+        """The project's own Phase 5 configuration, not a bespoke one."""
         dt = 0.05
         overrides = [
             f"simulation.max_ticks={int(total_s / dt) + 200}",

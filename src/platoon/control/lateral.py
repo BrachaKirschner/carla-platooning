@@ -1,32 +1,7 @@
 """Pure Pursuit lateral control.
 
-Given a lookahead point at distance ``L_d`` and a heading offset ``alpha``, the
-bicycle-model steering angle that puts the rear axle on a circular arc through
-that point is
-
-    delta = atan( 2 * L_wb * sin(alpha) / L_d )
-
-Three implementation details decide whether this tracks cleanly or weaves.
-
-**Geometry is referenced to the rear axle.** Pure Pursuit is derived for the
-rear axle, but CARLA's actor transform sits at the vehicle origin near its
-centre. Using the centre pose directly introduces a lateral offset proportional
-to steering angle, which shows up as steady-state cross-track error on curves
-and is easily mistaken for a gain problem. The controller shifts the reference
-back by half the wheelbase.
-
-**Lookahead scales with speed.** A fixed lookahead is unstable at high speed
-(the correction arrives too late) and sluggish at low speed (the arc is too
-flat to correct anything). ``L_d = clamp(k*v + L_min, L_min, L_max)``.
-
-**Steering rate is limited.** A truck's steering actuator cannot slew instantly,
-and an unlimited command produces a lateral acceleration spike that no comfort
-KPI survives.
-
-Sign convention follows CARLA's left-handed frame throughout: +y is the
-vehicle's right, yaw increases clockwise from above, and positive
-``VehicleControl.steer`` turns right. A lookahead point to the right therefore
-yields a positive ``alpha`` and a positive steer, with no sign flips anywhere.
+The controller tracks a speed-dependent lookahead point on the predecessor's
+breadcrumb path and converts the resulting curvature to steering.
 """
 
 from __future__ import annotations
@@ -59,10 +34,7 @@ class LateralDiagnostics:
 
 
 class PurePursuitController:
-    """Pure Pursuit steering.
-
-    Satisfies :class:`platoon.core.interfaces.LateralController`.
-    """
+    """Calculate steering from a lookahead point on the reference path."""
 
     def __init__(self, config: LateralConfig) -> None:
         self._cfg = config
@@ -70,7 +42,7 @@ class PurePursuitController:
         self._recovering = False
         self._diagnostics = LateralDiagnostics()
 
-    # -- interface ---------------------------------------------------------- #
+    # interface
     def compute(self, ego: EgoState, path, dt: float) -> float:
         """Normalised steering command in [-1, 1]. Positive turns right."""
         if dt <= 0.0:
@@ -112,28 +84,15 @@ class PurePursuitController:
         if distance < 1e-3:  # pragma: no cover - degenerate
             return self._last_steer
 
-        # Sanity-check the path before following it.
-        #
-        # A cross-track error of several lane widths is not a tracking error --
-        # it means the path belongs to a different lane. Measured on Town04, a
-        # 14.9 m cross-track error drove the steering to full lock for 71% of the
-        # run and the leader off the road. Steering hard towards a path in
-        # another carriageway is worse than holding the current heading, which is
-        # recoverable.
+        # Sanity-check the path before following it. A cross-track error of several lane
+        # widths is not a tracking error -- it means the path belongs to a different
+        # lane.
         cross_track = getattr(path, "cross_track_error", 0.0)
         if abs(cross_track) > cfg.max_cross_track_m:
-            # Ask the path to re-anchor, then keep steering.
-            #
-            # The previous behaviour -- stop steering and hold heading -- was a
-            # LATCH: refusing to steer guarantees the error keeps growing, so
-            # the condition never clears and the vehicle diverges permanently.
-            # Measured on Town04, a follower drifted to 101 m of cross-track
-            # error precisely because the guard had switched its steering off.
-            #
-            # A large error means the path's match is wrong, not that the path
-            # is unusable, so the correct response is to re-anchor and continue.
-            # Steering is still bounded by the rate limit below, so a re-anchor
-            # cannot produce a sudden lurch.
+            # Ask the path to re-anchor, then keep steering. The previous behaviour --
+            # stop steering and hold heading -- was a LATCH: refusing to steer
+            # guarantees the error keeps growing, so the condition never clears and the
+            # vehicle diverges permanently.
             if not self._recovering:
                 _log.warning(
                     "cross-track error %.1f m exceeds %.1f m: re-anchoring the "
@@ -178,7 +137,7 @@ class PurePursuitController:
         )
         return steer
 
-    # -- internals ---------------------------------------------------------- #
+    # internals
     def lookahead_distance(self, speed: float) -> float:
         """Speed-scaled lookahead, metres."""
         cfg = self._cfg
@@ -193,7 +152,7 @@ class PurePursuitController:
             ego.position[1] - offset * math.sin(ego.heading),
         )
 
-    # -- lifecycle ---------------------------------------------------------- #
+    # lifecycle
     def reset(self) -> None:
         self._last_steer = 0.0
         self._diagnostics = LateralDiagnostics()

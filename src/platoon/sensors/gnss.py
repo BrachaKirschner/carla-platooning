@@ -1,14 +1,4 @@
-"""GNSS wrapper.
-
-Absolute positioning only. The spacing estimate must never be derived by
-differencing two GNSS fixes: each carries metre-scale error, and differencing
-compounds both into a quantity whose entire budget is two metres. Radar
-measures the gap directly and is the only source used for it.
-
-GNSS earns its place for absolute localisation, and from Phase 3 as the
-position field carried in V2V messages -- where the receiver's own fix error
-and the sender's are genuinely independent.
-"""
+"""GNSS wrapper."""
 
 from __future__ import annotations
 

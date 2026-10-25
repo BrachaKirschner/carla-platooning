@@ -1,18 +1,4 @@
-"""Deterministic seed derivation.
-
-One master seed in the config reproduces every stochastic component in the
-system. Component seeds are *derived* from it by hashing the component name,
-rather than being configured independently, which gives three properties:
-
-* One number in the run metadata reproduces the entire run.
-* Adding a new stochastic component later cannot perturb the seeds of the
-  existing ones -- so results from earlier phases stay reproducible.
-* Repetition *r* of an experiment is ``master_seed`` offset by *r*, giving
-  independent-but-reproducible replicates for the Phase 6 statistics.
-
-The derivation uses BLAKE2b rather than Python's ``hash()``, which is salted
-per process and would silently break reproducibility across runs.
-"""
+"""Deterministic seed derivation."""
 
 from __future__ import annotations
 

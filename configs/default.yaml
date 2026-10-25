@@ -310,9 +310,9 @@ control:
     # transmitted acceleration carries the sender's perception-noise ripple,
     # and feeding it forward unfiltered amplifies that ripple DOWN the string
     # even while the spacing error attenuates (measured: 0.0055 -> 0.0810
-    # m/s^2/tick, peak jerk 4.99 against a 1.0 KPI). 1.0 Hz was selected by
+    # m/s^2/tick, peak jerk 4.99 against a 1.0 KPI). 2.0 Hz was selected by
     # measurement across the excitation band -- see docs/development/PHASE4.md §3.3.
-    kff_filter_hz: 1.0
+    kff_filter_hz: 2.0
     # Fraction of max_jerk the controller commands, leaving margin for the
     # plant's own amplification. DEFAULTS TO 1.0 (no margin): the
     # amplification was measured at 27% where the pedal repeatedly crosses the
@@ -370,7 +370,10 @@ control:
     enabled: true
     # Sits above the KPI threshold (TTC > 1.0 s) so the governor intervenes
     # before the criterion is breached, not after.
-    ttc_threshold_s: 1.5
+    # Trigger before the 1.0 s KPI boundary.  The former 1.5 s threshold,
+    # combined with persistence and a fixed 20 Hz tick, allowed the measured
+    # TTC to fall below one second during hard braking.
+    ttc_threshold_s: 2.0
     min_gap_m: 4.0
     abort_gap_m: 2.0
     trigger_persistence_ticks: 2   # 100 ms at 20 Hz; rejects estimator transients

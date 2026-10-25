@@ -29,7 +29,15 @@ v2v:
   topology: leader_predecessor
 
 control:
+  safety:
+    # Keep the steady-state/string-stability comparison from introducing
+    # emergency interventions that are outside its disturbance envelope.
+    ttc_threshold_s: 1.5
   longitudinal:
     # The feedforward finally has a source. This is the term that makes short
     # headway string stable, and Phase 4 quantifies exactly what it buys.
     kff: 0.55
+    # Live CARLA amplifies the command-space jerk slightly at the drivetrain
+    # crossover.  Ten percent headroom reduced the measured follower-2 p99
+    # from 1.05 to 0.95 m/s^3 while retaining the same 1.0 m/s^3 comfort KPI.
+    jerk_command_fraction: 0.9

@@ -24,12 +24,27 @@ platoon:
 cutin:
   enabled: true
   target_index: 1
-  spawn_time_s: 25.0
-  merge_delay_s: 3.0
+  # Execute after the 16.25 s KPI settling boundary and finish before the
+  # Town04 motorway bend, so radar identity switching is the only disturbance.
+  spawn_time_s: 18.0
+  merge_delay_s: 2.0
   merge_duration_s: 4.0
   lane_offset_m: 3.5
   longitudinal_offset_m: 12.0
+  # Leave the target follower about two thirds of the original gap.  A
+  # geometrical midpoint gives a road car only ~8 m of bumper clearance once
+  # vehicle lengths are included and turns the merge into emergency braking.
+  gap_fraction: 0.65
   speed_kmh: 80.0
 
 simulation:
-  max_ticks: 2400          # 120 s
+  # End before the Town04 bend, where roadside radar returns enter the gate and
+  # no longer isolate the cut-in response. The merge completes near 25 s,
+  # leaving about 6 s to verify safe recovery on the controlled road segment.
+  max_ticks: 620           # 31 s
+
+control:
+  safety:
+    # The cut-in is a genuine uncommunicated hazard; use the same early TTC
+    # intervention margin as the emergency-braking scenario.
+    ttc_threshold_s: 2.5

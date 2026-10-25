@@ -1,16 +1,4 @@
-"""CARLA server connection management.
-
-Responsibilities are kept narrow: establish and validate a connection, load
-the map, and expose the client/world handles. World *settings* belong to
-:mod:`platoon.simulation.world_manager`; conflating the two is what produces
-the classic bug where a failed connection leaves the server stuck in
-synchronous mode.
-
-The retry loop exists because a CARLA server that is still loading refuses
-connections for several seconds. In a batch sweep that restarts the simulator
-between conditions, retrying is the difference between an unattended run and
-a babysat one.
-"""
+"""CARLA server connection management."""
 
 from __future__ import annotations
 
@@ -41,8 +29,9 @@ class CarlaConnection:
         self._traffic_manager: Optional[Any] = None
         self._server_version: str = "unknown"
         self._client_version: str = "unknown"
+        self._backend: str = "unknown"
 
-    # -- connection --------------------------------------------------------- #
+    # connection
     def connect(self) -> Any:
         """Connect with bounded retries and exponential backoff."""
         carla = get_carla()
@@ -63,6 +52,10 @@ class CarlaConnection:
                 # contact the server and would "succeed" against nothing.
                 self._server_version = str(client.get_server_version())
                 self._client_version = str(client.get_client_version())
+                self._backend = (
+                    "live_carla" if getattr(carla, "__name__", "") == "carla"
+                    else "offline_test_double"
+                )
                 self._client = client
                 _log.info(
                     "connected to CARLA %s:%d (server=%s, client=%s)",
@@ -108,29 +101,9 @@ class CarlaConnection:
             raise CarlaVersionError(message)
         _log.warning("%s (continuing: enforce_version_match is disabled)", message)
 
-    # -- world -------------------------------------------------------------- #
+    # world
     def load_world(self) -> Any:
-        """Load the configured map, or clean and reuse the loaded one.
-
-        The original design called ``reload_world()`` whenever the wanted map
-        was already loaded, on the reasoning that a full reload guarantees no
-        actor leaked from a crashed previous run survives into this one.
-        Measured directly against a real CARLA 0.9.16 server on Windows,
-        ``reload_world()`` on an already-loaded large map (Town04) routinely
-        exceeded the 30 s RPC timeout and, once, failed all 5 retries outright
-        (over 4 minutes) -- not a transient hiccup but a systematically
-        unreliable operation in this environment.
-
-        The actual requirement is a clean world, not specifically a reloaded
-        one. Since teardown is independently verified to destroy every actor
-        it registers (see ``run_phase0_smoke.py``'s actor-count check), the
-        only actors that can legitimately be left behind are from a run that
-        crashed before its own teardown ran. Destroying those directly is
-        exactly as clean as a reload and does not depend on the server
-        rebuilding its streaming state, so it is used instead whenever the
-        wanted map is already loaded. A genuine map *switch* still goes
-        through ``load_world()``, which has not shown this failure mode.
-        """
+        """Load the configured map, or clean and reuse the loaded one."""
         if self._client is None:
             raise CarlaConnectionError("connect() must be called before load_world()")
 
@@ -225,7 +198,7 @@ class CarlaConnection:
             )
         return self._traffic_manager
 
-    # -- accessors ---------------------------------------------------------- #
+    # accessors
     @property
     def client(self) -> Any:
         if self._client is None:
@@ -253,6 +226,7 @@ class CarlaConnection:
     def version_info(self) -> dict:
         """Version provenance, archived in the run metadata."""
         return {
+            "backend": self._backend,
             "carla_client": self._client_version,
             "carla_server": self._server_version,
             "host": self._config.host,

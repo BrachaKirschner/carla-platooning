@@ -1,12 +1,4 @@
-"""Geometry helpers.
-
-The important one is :func:`bumper_to_bumper_gap`. Every KPI in the project is
-defined on bumper-to-bumper clearance, but CARLA reports actor *centre*
-transforms. With 8-12 m vehicles, using centre distance instead would inflate
-every reported gap by roughly a vehicle length -- larger than the entire
-2 m gap-error budget. Centralising the conversion here means the mistake can
-be made in exactly one place, and it is tested.
-"""
+"""Geometry helpers."""
 
 from __future__ import annotations
 
@@ -53,20 +45,9 @@ def bumper_to_bumper_gap(
     follower_extent_x: float,
     leader_position: Sequence[float],
     leader_extent_x: float,
+    leader_heading: float | None = None,
 ) -> float:
-    """Clearance between the follower's front bumper and the leader's rear.
-
-    ``extent_x`` is the CARLA bounding-box half-length along the vehicle's
-    longitudinal axis, so a full vehicle length is ``2 * extent_x``.
-
-    The centre-to-centre distance is projected onto the *follower's* heading
-    before the extents are removed. On a curve the vehicles are not collinear,
-    and projecting keeps the result a true longitudinal clearance rather than
-    a chord length that shrinks as the curve tightens.
-
-    The result may be negative, which denotes overlap; that is deliberate,
-    since clamping would hide a collision from the safety metrics.
-    """
+    """Clearance between the follower's front bumper and the leader's rear."""
     dx = leader_position[0] - follower_position[0]
     dy = leader_position[1] - follower_position[1]
     longitudinal = dx * math.cos(follower_heading) + dy * math.sin(follower_heading)
@@ -83,11 +64,17 @@ def bumper_to_bumper_gap(
     # reads as being BEHIND the follower.
     #
     # Using the true separation whenever the leader is genuinely ahead removes
-    # the collapse. The straight-line distance still slightly under-reads the
-    # arc a vehicle must travel, but by centimetres at highway radii (0.006 m
-    # at R=500 m, 21 m gap) rather than by tens of metres.
+    # the projection collapse.  If both tangent headings are known, convert
+    # that chord to an arc: c = 2 R sin(theta/2), s = R theta.  Limit the
+    # correction to a local (<= 90 degree) bend; a larger disagreement means
+    # the actors are not following the same lane and the circular model does
+    # not apply.
     if longitudinal > 0.0:
         separation = math.hypot(dx, dy)
+        if leader_heading is not None:
+            theta = abs(normalise_angle(leader_heading - follower_heading))
+            if 1e-6 < theta <= math.pi / 2.0:
+                separation *= theta / (2.0 * math.sin(theta / 2.0))
     else:
         # Leader is behind: keep the signed projection so an overlap or an
         # overtake is still reported as negative rather than as a positive

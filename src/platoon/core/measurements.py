@@ -1,14 +1,4 @@
-"""Sensor measurement types.
-
-Placed in ``core`` so that ``sensors`` (which produces them) and ``estimation``
-(which consumes them) both depend only on the domain layer, keeping the
-dependency graph a DAG.
-
-These mirror the CARLA sensor payloads but are plain Python: the sensor
-wrappers convert once, at the boundary, so no estimator ever touches a
-``carla.RadarMeasurement``. That is what allows the whole estimation stack to
-be unit-tested against synthetic scans with no simulator running.
-"""
+"""Sensor measurement types."""
 
 from __future__ import annotations
 
@@ -31,24 +21,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class RadarDetection:
-    """One radar return, in the sensor's spherical frame.
-
-    Mirrors ``carla.RadarDetection``.
-
-    Attributes:
-        depth: Range to the return, metres.
-        azimuth: Horizontal angle from the sensor's forward axis, radians.
-            Positive is to the sensor's right, matching CARLA's left-handed
-            frame and the sign convention used everywhere else in this project.
-        altitude: Vertical angle from the sensor's forward axis, radians.
-        velocity: Radial velocity of the return relative to the sensor, m/s.
-            **The sign convention of this field is verified at run time rather
-            than assumed** -- see :mod:`platoon.sensors.radar`, which
-            cross-checks it against ground truth during warm-up. The CARLA
-            documentation describes it as velocity "towards the sensor", which
-            is ambiguous about sign, and getting it backwards inverts the
-            controller's entire damping term.
-    """
+    """One radar return, in the sensor's spherical frame."""
 
     depth: float
     azimuth: float
@@ -155,7 +128,7 @@ class GnssSample:
 class CollisionEvent:
     """A collision reported by CARLA's collision sensor.
 
-    Recorded because "zero collisions" is a headline safety KPI, and inferring
+    Recorded because "zero collisions" is a safety KPI, and inferring
     collisions from a negative gap in post-processing would miss impacts with
     anything other than the tracked predecessor.
     """

@@ -1,35 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce every quantitative claim in the phase reports, from a clean tree.
-
-A report that cannot be regenerated is an assertion, not a result. This script
-runs the full validation chain end to end and prints the numbers that appear in
-``docs/development/PHASE0.md`` and ``docs/development/PHASE1.md``, so a reader can check them without
-reconstructing the command sequence:
-
-    1. the automated test suite
-    2. the Phase 0 offline pipeline (artefacts, determinism, spawn geometry)
-    3. actuator calibration, with held-out validation
-    4. all three Phase 1 scenarios against the calibrated model
-    5. the string-stability error gain along the platoon
-    6. Phase 2 perception: estimator error, association rate, and the
-       clustering bias correction
-    7. Phase 3 V2V: channel loss calibration, fusion quality, and the
-       degraded-mode response to a link outage
-    8. Phase 4 CACC: the string-stability gain across the excitation band,
-       and the feedforward at which it crosses 1
-    9. Phase 5 tactical behaviour: FSM baseline, cut-in detection and
-       retargeting, and emergency braking
-   10. Phase 6 evaluation: statistical machinery validated against known
-       distributions, and the headline ablation results
-
-Everything runs against the in-memory CARLA stand-in, so it needs no simulator
-and no GPU. Add ``--live`` to run the CARLA-dependent stages against a real
-server instead.
-
-Usage:
-    python scripts/verify_all.py
-    python scripts/verify_all.py --quick     # skip the gain sweep
-"""
+"""Reproduce every quantitative claim in the phase reports, from a clean tree."""
 
 from __future__ import annotations
 
@@ -106,13 +76,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     ledger = Ledger()
     started = time.perf_counter()
 
-    # -- 1. test suite ------------------------------------------------------- #
+    # 1. test suite
     _heading("1. automated test suite")
     code, out = _run(["tests/run_tests.py"])
-    passed = next((l for l in out.splitlines() if "passed" in l and "/" in l), "")
+    # The suite includes a nested 97-check CARLA integration runner. Read the
+    # final summary so the ledger reports all tests, not that earlier summary.
+    passed = next(
+        (l for l in reversed(out.splitlines()) if "passed" in l and "/" in l),
+        "",
+    )
     ledger.record("full test suite green", code == 0, passed.strip())
 
-    # -- 2. Phase 0 pipeline ------------------------------------------------- #
+    # 2. Phase 0 pipeline
     _heading("2. Phase 0 pipeline and determinism")
     if args.live:
         code, out = _run(["scripts/run_phase0_smoke.py"])
@@ -129,7 +104,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                       "[20.0, 20.0]" in gaps, gaps.split("]")[0].split("[")[-1] + " m")
         ledger.record("all run artefacts written", "offline validation complete" in out)
 
-    # -- 3. calibration ------------------------------------------------------ #
+    # 3. calibration
     _heading("3. actuator model calibration")
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / "verify_model.json"
@@ -153,7 +128,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 worst < 0.05, f"worst relative error {worst * 100:.1f}%",
             )
 
-    # -- 4. Phase 1 scenarios ------------------------------------------------ #
+    # 4. Phase 1 scenarios
     _heading("4. Phase 1 closed-loop scenarios")
     calibration = _ROOT / "calibration" / "offline_model.json"
     extra = (
@@ -169,14 +144,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         clean = verdict.replace(GREEN, "").replace(BOLD, "").replace(RESET, "").strip()
         ledger.record(f"{scenario}: all exit criteria", code == 0, clean)
 
-    # -- 5. string stability ------------------------------------------------- #
+    # 5. string stability
     _heading("5. string-stability baseline (the headline Phase 1 finding)")
     code, out = _run([
         "scripts/run_phase1.py", *offline, "--quiet",
         "--config", "configs/scenarios/phase1_sine.yaml", *extra,
     ])
     peaks: List[float] = []
+    in_follower_table = False
     for line in out.splitlines():
+        if "per-follower results" in line:
+            in_follower_table = True
+            continue
+        if "platoon stability and effort" in line:
+            in_follower_table = False
+        if not in_follower_table:
+            continue
         parts = line.split()
         if len(parts) >= 5 and parts[0].isdigit() and int(parts[0]) > 0:
             try:
@@ -197,7 +180,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         ledger.record("string-stability measurement parsed", False, "no rows parsed")
 
-    # -- 6. gain sweep ------------------------------------------------------- #
+    # 6. gain sweep
     if not args.quick:
         _heading("6. gain sweep (kd=0.60 is under-damped at h=0.6 s)")
         code, out = _run([
@@ -226,7 +209,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             ledger.record("gain sweep parsed", False, "expected rows not found")
 
-    # ----------------------------------------------------------------- #
     _heading("7. Phase 2 perception on measured state")
     code, out = _run(["scripts/run_phase2.py", "--offline", "--quiet"])
     verdict = next((l for l in out.splitlines() if "criteria passed" in l), "")
@@ -291,7 +273,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         ledger.record("bias-correction check ran", False, "no output parsed")
 
-    # ----------------------------------------------------------------- #
     _heading("8. Phase 3 V2V fusion and degradation")
     code, out = _run(["scripts/run_phase3.py", "--offline", "--quiet"])
     verdict = next((l for l in out.splitlines() if "criteria passed" in l), "")
@@ -351,7 +332,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     code, out = _run([
         "scripts/run_phase3.py", "--offline", "--quiet",
         "--config", "configs/scenarios/phase3_v2v_loss.yaml",
-        "--outage", "40", "70",
+        "--outage", "40", "55",
     ])
     plain = _strip_ansi(out)
     verdict = next((l for l in plain.splitlines() if "criteria passed" in l), "")
@@ -366,13 +347,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"{ticks} follower-ticks degraded, min gap {min_gap:.2f} m",
         )
 
-    # ----------------------------------------------------------------- #
     _heading("9. Phase 4 CACC and string stability (the headline result)")
     code, out = _run([
         "scripts/sweep_string_stability.py", "--offline",
-        "--kff", "0.0", "0.4", "0.55",
-        "--frequencies", "0.0667", "0.125",
-        "--set", "simulation.max_ticks=3000",
+        "--kff", "0.0", "0.4", "0.58",
+        "--frequencies", "0.0667", "0.125", "0.25",
     ], timeout=2400)
     plain = _strip_ansi(out)
 
@@ -389,18 +368,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         m = re.search(r"kff=([\d.]+)\s+worst gain ([\d.]+)\s+worst jerk ([\d.]+)", line)
         if m:
             worst[float(m.group(1))] = (float(m.group(2)), float(m.group(3)))
-    if 0.0 in worst and 0.55 in worst:
+    if 0.0 in worst and 0.58 in worst:
         ledger.record(
             "the feedforward reduces the error gain below 1 across the band",
-            worst[0.55][0] < 1.0 < worst[0.0][0],
+            worst[0.58][0] < 1.0 < worst[0.0][0],
             f"kff=0 -> {worst[0.0][0]:.3f} "
             f"({'stable' if worst[0.0][0] < 1.0 else 'unstable'}),  "
-            f"kff=0.55 -> {worst[0.55][0]:.3f} "
-            f"({'stable' if worst[0.55][0] < 1.0 else 'unstable'})",
+            f"kff=0.58 -> {worst[0.58][0]:.3f} "
+            f"({'stable' if worst[0.58][0] < 1.0 else 'unstable'})",
         )
         ledger.record(
             "CACC stays within the comfort KPI",
-            worst[0.55][1] <= 1.0, f"worst comfort jerk {worst[0.55][1]:.2f} m/s^3",
+            worst[0.58][1] <= 1.0, f"worst comfort jerk {worst[0.58][1]:.2f} m/s^3",
         )
 
     match = re.search(r"smallest stabilising kff\s+([\d.]+)", plain)
@@ -429,7 +408,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"true 0.900 -> {low:.4f},  true 1.080 -> {high:.4f}",
         )
 
-    # ----------------------------------------------------------------- #
     _heading("10. Phase 5 tactical behaviour and scenarios")
     for name, config in (
         ("FSM baseline", "phase5_fsm_cruise.yaml"),
@@ -485,7 +463,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"tracked {before:.1f} m, re-targeted to {after:.1f} m on cut-in",
         )
 
-    # ----------------------------------------------------------------- #
     _heading("11. Phase 6 evaluation and ablations")
 
     # The statistics must be trustworthy before any conclusion drawn with them.

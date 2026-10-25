@@ -7,6 +7,8 @@ import tempfile
 from pathlib import Path
 from typing import List
 
+import numpy as np
+
 from conftest import DEFAULT_CONFIG  # noqa: F401
 from conftest import *  # noqa: F401,F403
 
@@ -17,7 +19,7 @@ from platoon.config.manager import ConfigManager
 from platoon.config.schema import EstimationConfig, RadarConfig
 from platoon.core.exceptions import ConfigValidationError
 from platoon.core.measurements import RadarDetection, RadarScan
-from platoon.estimation.association import RadarTargetAssociator
+from platoon.estimation.association import LidarTargetAssociator, RadarTargetAssociator
 from platoon.estimation.sensor_estimator import GapFilter
 from platoon.sensors.factory import attach_sensors
 from platoon.sensors.radar import RadarSignConvention
@@ -52,9 +54,7 @@ def _identity_rate(detection: RadarDetection) -> float:
     return detection.velocity
 
 
-# --------------------------------------------------------------------------- #
 # Association: the failure modes this module exists to prevent
-# --------------------------------------------------------------------------- #
 def test_static_clutter_is_rejected_by_ground_speed():
     """Guard rails have zero ground speed; the predecessor does not."""
     associator = RadarTargetAssociator()
@@ -75,13 +75,7 @@ def test_static_clutter_is_rejected_by_ground_speed():
 
 
 def test_nearest_return_is_not_the_predecessor_on_a_curve():
-    """The headline association failure.
-
-    On a left-hand bend the predecessor sits at appreciable azimuth while the
-    barrier on the inside sits nearly straight ahead and much closer. A
-    "nearest return near boresight" heuristic locks onto the barrier exactly
-    when the platoon most needs the vehicle.
-    """
+    """Reject the main association failure case."""
     associator = RadarTargetAssociator()
     ego_speed, yaw_rate = 22.0, 0.06     # rad/s, a gentle bend
 
@@ -182,9 +176,41 @@ def test_empty_scan_yields_no_target():
     assert result.target is None and result.total_detections == 0
 
 
-# --------------------------------------------------------------------------- #
+def test_lidar_rejects_ego_cab_returns_before_selecting_predecessor():
+    """A roof lidar must not mistake the truck's own cab for a target."""
+    associator = LidarTargetAssociator(min_longitudinal_m=3.0)
+    ego_cab = np.array([
+        [0.8, -0.3, -1.6],
+        [1.0, 0.0, -1.5],
+        [1.2, 0.3, -1.4],
+    ])
+    predecessor = np.array([
+        [24.0, -0.4, -1.4],
+        [24.1, -0.2, -1.2],
+        [24.2, 0.0, -1.0],
+        [24.3, 0.2, -0.8],
+        [24.4, 0.4, -0.6],
+    ])
+
+    result = associator.associate(
+        np.vstack((ego_cab, predecessor)),
+        ego_speed=20.0,
+        yaw_rate=0.0,
+        sensor_height_m=2.8,
+    )
+
+    assert result.target is not None
+    assert result.target.longitudinal > 23.0
+
+
 # Radar sign convention -- measured, never assumed
-# --------------------------------------------------------------------------- #
+def test_unresolved_sign_never_reaches_the_controller():
+    """An unverified sign is less safe than temporarily omitting range rate."""
+    convention = RadarSignConvention(min_speed=3.0, samples_required=5)
+    detection = RadarDetection(30.0, 0.0, 0.0, 5.0)
+    assert convention.range_rate(detection) == 0.0
+
+
 def test_sign_convention_is_measured_from_static_returns():
     """A sign error turns the controller's damping into positive feedback and
     presents as 'badly tuned', so it is resolved from data, not configuration."""
@@ -212,9 +238,7 @@ def test_sign_convention_ignores_a_stationary_ego():
     assert not convention.resolved
 
 
-# --------------------------------------------------------------------------- #
 # Gap filter
-# --------------------------------------------------------------------------- #
 def test_filter_smooths_measurement_noise():
     import random
 
@@ -259,9 +283,7 @@ def test_first_measurement_initialises_rather_than_being_blended():
     assert math.isclose(gap_filter.range_rate, -3.0)
 
 
-# --------------------------------------------------------------------------- #
 # Configuration
-# --------------------------------------------------------------------------- #
 def test_sensor_estimator_requires_a_radar():
     assert _raises(
         ConfigValidationError, ConfigManager.load, DEFAULT_CONFIG,
@@ -292,9 +314,7 @@ def test_track_gate_must_exceed_the_cluster_radius():
     assert _raises(ConfigValidationError, config.validate)
 
 
-# --------------------------------------------------------------------------- #
 # End to end
-# --------------------------------------------------------------------------- #
 def _run(tmp: str, config: str = "phase2_steady_cruise.yaml", ticks: int = 700, **over):
     set_args = [
         f"logging.output_root={tmp}", "logging.console_level=CRITICAL",
@@ -348,19 +368,9 @@ def test_estimator_is_a_config_switch_not_a_code_change():
         sensed, _ = _run(tmp, ticks=400, estimation__estimator="sensor")
         for key in truth["per_follower"]:
             assert sensed["per_follower"][key]["min_gap_m"] > 0.0
-        # Both arms hold the platoon, which is what the protocol swap must
-        # preserve.
-        #
-        # This previously asserted that the sensor arm's gap error was at least
-        # half the ground-truth arm's -- "perception costs something". That held
-        # only on a straight road, where the two references coincide. On a curve
-        # they measure different quantities: ground truth is the inter-origin
-        # distance projected on the follower's heading, while radar range is a
-        # chord to a predecessor sitting slightly off-boresight. Each controller
-        # tracks its own reference well, so the inequality is not meaningful.
-        #
-        # The perception COST is quantified properly in run_phase2.py, which
-        # scores the estimate against truth on the same geometry.
+        # Both arms hold the platoon, which is what the protocol swap must preserve.
+        # This previously asserted that the sensor arm's gap error was at least half the
+        # ground-truth arm's -- "perception costs something".
         for key in truth["per_follower"]:
             assert sensed["per_follower"][key]["mean_abs_gap_error_m"] < 0.5
             assert truth["per_follower"][key]["mean_abs_gap_error_m"] < 0.5
@@ -412,9 +422,7 @@ def test_sensor_suite_reports_delivery_statistics():
             assert suite.imu_sample() is not None
 
 
-# --------------------------------------------------------------------------- #
 # Kalman correctness, against a reference implementation
-# --------------------------------------------------------------------------- #
 def _reference_predict(x, P, dt, q):
     """Textbook P = F P F' + Q for the constant-velocity gap model."""
     x = [x[0] + x[1] * dt, x[1]]
@@ -436,15 +444,8 @@ def _reference_update(x, P, index, z, R):
 
 
 def test_the_gap_filter_matches_a_reference_kalman_implementation():
-    """The sequential scalar update must form every term from the covariance
-    BEFORE the measurement is applied.
-
-    It did not: P[index][index] was written first and the already-shrunk value
-    then reused to correct P[other][index]. That under-corrects the
-    cross-covariance and leaves P asymmetric -- measured at 66% after thirty
-    updates, for a matrix that is symmetric by construction. The gains derived
-    from an asymmetric covariance are no longer optimal, and the filter's own
-    confidence is read by the fusion cross-check and the dropout logic.
+    """The sequential scalar update must form every term from the covariance BEFORE the
+    measurement is applied.
     """
     q, r_range, r_rate = 1.5**2, 0.2**2, 0.1**2
     filt = GapFilter(1.5, 0.2, 0.1)

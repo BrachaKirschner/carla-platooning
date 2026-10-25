@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""Offline Phase 0 validation -- no CARLA server required.
-
-Runs the identical production code path as ``run_phase0_smoke.py`` with the
-fake CARLA module injected, and prints the resulting run artefacts. Useful for
-verifying an installation, reviewing the pipeline without a GPU, and as the CI
-gate before anything touches a real simulator.
-
-Usage:
-    python scripts/validate_offline.py
-    python scripts/validate_offline.py --set platoon.size=5
-"""
+"""Offline Phase 0 validation -- no CARLA server required."""
 
 from __future__ import annotations
 

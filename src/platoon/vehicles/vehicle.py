@@ -1,20 +1,4 @@
-"""Typed wrapper around a CARLA vehicle actor.
-
-This is the project's ``VehicleInterface``: the single boundary where domain
-types meet CARLA types. Everything above it speaks :class:`EgoState` and
-:class:`ControlCommand`; everything below speaks ``carla.Transform`` and
-``carla.VehicleControl``.
-
-Three unit conversions are handled here once, rather than being rediscovered
-in every consumer:
-
-* **Yaw is degrees in CARLA, radians everywhere else.** Mixing them produces
-  a steering controller that is wrong by a factor of 57.
-* **Angular velocity is deg/s in CARLA.**
-* **Acceleration is a world-frame vector in CARLA**, but controllers need the
-  scalar *longitudinal* component. The body-x projection is done here so that
-  no two consumers can project it differently.
-"""
+"""Typed wrapper around a CARLA vehicle actor."""
 
 from __future__ import annotations
 
@@ -61,7 +45,7 @@ class Vehicle:
 
         self._last_command = ControlCommand.neutral()
 
-    # -- identity ----------------------------------------------------------- #
+    # identity
     @property
     def actor(self) -> Any:
         return self._actor
@@ -118,7 +102,7 @@ class Vehicle:
         except AttributeError:  # pragma: no cover
             return True
 
-    # -- state -------------------------------------------------------------- #
+    # state
     def get_ground_truth(self, sim_time: float) -> EgoState:
         """Exact kinematic state from the simulator.
 
@@ -171,6 +155,7 @@ class Vehicle:
             follower_extent_x=self._extent_x,
             leader_position=(float(lead_tf.location.x), float(lead_tf.location.y)),
             leader_extent_x=leader.extent_x,
+            leader_heading=math.radians(lead_tf.rotation.yaw),
         )
 
     @property
@@ -179,7 +164,7 @@ class Vehicle:
         velocity = self._actor.get_velocity()
         return math.hypot(float(velocity.x), float(velocity.y))
 
-    # -- actuation ---------------------------------------------------------- #
+    # actuation
     def apply_control(self, command: ControlCommand) -> None:
         """Send a command to the actor, resolving throttle/brake conflicts.
 
@@ -245,7 +230,7 @@ class Vehicle:
     def set_simulate_physics(self, enabled: bool) -> None:
         self._actor.set_simulate_physics(enabled)
 
-    # -- physics ------------------------------------------------------------ #
+    # physics
     def get_physics_control(self) -> Any:
         return self._actor.get_physics_control()
 
@@ -280,7 +265,7 @@ class Vehicle:
             ]
         return summary
 
-    # -- sensors ------------------------------------------------------------ #
+    # sensors
     def attach_sensor(self, name: str, sensor: Any) -> None:
         self._sensors[name] = sensor
 

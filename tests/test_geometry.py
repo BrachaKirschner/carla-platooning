@@ -39,17 +39,7 @@ def test_bumper_to_bumper_removes_both_vehicle_extents():
 
 
 def test_bumper_to_bumper_does_not_collapse_with_bearing():
-    """The gap must not shrink just because the leader is off-boresight.
-
-    This test previously asserted the OPPOSITE -- that the gap is the pure
-    longitudinal projection -- and that assertion encoded the defect. The
-    projection scales by cos(bearing), so on a bend it under-reads, the
-    controller believes it is closer than it is and drops back, which increases
-    the bearing and makes it under-read further. That positive feedback drove a
-    follower 112 m behind its target on Town04 while its instantaneous minimum
-    gap was 5 m. Beyond 90 degrees the projection goes negative and a leader
-    ahead reads as being behind.
-    """
+    """The gap must not shrink just because the leader is off-boresight."""
     separation = 20.0
     for bearing_deg in (0.0, 10.0, 30.0, 60.0, 85.0):
         bearing = math.radians(bearing_deg)
@@ -63,6 +53,25 @@ def test_bumper_to_bumper_does_not_collapse_with_bearing():
         assert math.isclose(gap, separation - 5.0, abs_tol=1e-6), (
             f"gap collapsed to {gap:.2f} m at {bearing_deg} deg of bearing"
         )
+
+
+def test_bumper_to_bumper_uses_lane_arc_when_both_headings_are_known():
+    """Ground-truth spacing follows the lane rather than its shorter chord."""
+    radius = 30.0
+    angle = math.radians(45.0)
+    follower = (radius, 0.0)
+    leader = (radius * math.cos(angle), radius * math.sin(angle))
+
+    gap = bumper_to_bumper_gap(
+        follower_position=follower,
+        follower_heading=math.pi / 2.0,
+        follower_extent_x=2.5,
+        leader_position=leader,
+        leader_extent_x=2.5,
+        leader_heading=math.pi / 2.0 + angle,
+    )
+
+    assert math.isclose(gap, radius * angle - 5.0, abs_tol=1e-9)
 
 
 def test_bumper_to_bumper_reports_a_vehicle_behind_as_negative():

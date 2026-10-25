@@ -1,10 +1,4 @@
-"""Attaches the configured sensor suite to a vehicle.
-
-Every sensor is registered with the :class:`~platoon.vehicles.registry.ActorRegistry`
-so teardown remains centralised: sensors are destroyed before their parent
-vehicles, and stopped before they are destroyed, which is what prevents a
-queued callback firing against freed memory.
-"""
+"""Attaches the configured sensor suite to a vehicle."""
 
 from __future__ import annotations
 

@@ -1,46 +1,4 @@
-"""Tactical behaviour finite-state machine.
-
-Replaces :class:`~platoon.control.planner.CommAwarePlanner`, which handled a
-single binary condition (link up / link down). The FSM handles the full
-tactical vocabulary declared in Phase 0's :class:`BehaviorMode`, and it is the
-first component whose output depends on more than one input at once.
-
-Design rules
-------------
-
-**Transitions are guards, not side effects.** Each transition is a pure
-predicate over ``(ego, rel, comm, context)``. A guard that mutated state would
-make the reachable-state set depend on evaluation order, and the machine would
-stop being analysable. All mutation happens in one place, after a transition is
-selected.
-
-**Every state has a dwell time.** Without one a state whose guard sits on a
-threshold will chatter at the tick rate, and the vehicle chases a setpoint that
-changes 20 times a second. Dwell times are asymmetric where the risk is
-asymmetric — leaving a conservative state is always slower than entering it.
-
-**Priority is explicit and fixed.** Guards are evaluated in a defined order, so
-when two conditions hold simultaneously the outcome is determined rather than
-incidental. Safety-driven transitions outrank comfort-driven ones; nothing
-outranks ``EMERGENCY_BRAKE``.
-
-**The FSM sets targets; it does not actuate.** It emits a
-:class:`~platoon.core.types.Decision` exactly as the Phase 1 planner did, so
-every controller downstream is untouched. That is what allows the Phase 4
-string-stability result to be re-measured under the FSM and compared directly.
-
-Why the modes are what they are
--------------------------------
-``JOIN`` and ``GAP_CLOSING`` are distinct: the first is a vehicle that is not
-yet a platoon member and must approach under its own speed limit, the second is
-a member whose gap has opened and is recovering. They differ in what happens if
-the manoeuvre fails — a failed join simply does not join.
-
-``CUTIN_RESPONSE`` is separate from ``GAP_OPENING`` because a cut-in changes
-*which vehicle* is being followed, not merely the distance to it. Treating it as
-a gap disturbance is the classic way to end up regulating against a vehicle that
-is no longer ahead.
-"""
+"""Finite-state tactical behaviour planner."""
 
 from __future__ import annotations
 
@@ -186,7 +144,7 @@ class BehaviorStateMachine:
         )
         self._target_gap: Optional[float] = None
 
-    # -- interface ---------------------------------------------------------- #
+    # interface
     def decide(
         self,
         ego: EgoState,
@@ -210,7 +168,7 @@ class BehaviorStateMachine:
 
         return self._build_decision(ego, rel, dt, reason)
 
-    # -- transition logic ---------------------------------------------------- #
+    # transition logic
     def _select(
         self,
         ego: EgoState,
@@ -228,16 +186,7 @@ class BehaviorStateMachine:
         if context.abort_requested:
             return BehaviorMode.ABORT, "abort requested"
 
-        # 2. Emergency braking. Owned by the safety governor, which has
-        #    independent authority; the FSM mirrors the state so telemetry and
-        #    the spacing target agree with what the vehicle is actually doing.
-        #
-        #    Exit uses a HIGHER threshold than entry. TTC recovers the instant
-        #    braking takes effect, so a single threshold makes the state
-        #    oscillate at the dwell period -- measured at 13 transitions per
-        #    follower through one braking event, against 4-5 legitimate ones.
-        #    This is the same hysteresis principle already applied to DEGRADED
-        #    (PHASE3 §2) and to the governor's own release.
+        # 2. Emergency braking.
         if rel.has_target:
             ttc = rel.time_to_collision()
             if self._emergency.update(ttc):
@@ -291,20 +240,7 @@ class BehaviorStateMachine:
         return BehaviorMode.PLATOON_FOLLOW, "nominal"
 
     def _cutin_detected(self, rel: RelativeState, context: FSMContext) -> bool:
-        """Whether a foreign vehicle has taken the gap.
-
-        Two independent signatures, either of which is sufficient:
-
-        * the perception layer re-associated to a **new track** (the reason
-          track continuity was built in Phase 2 -- a cut-in appears as a new
-          track, not as a discontinuity in the old one);
-        * the radar gap disagrees with the V2V predecessor's reported gap by
-          more than the cross-check tolerance, which means the vehicle the
-          radar sees is not the vehicle the platoon is talking to.
-
-        The second is the stronger signal because it is *positive* evidence of
-        a third vehicle, not merely the absence of the expected one.
-        """
+        """Whether a foreign vehicle has taken the gap."""
         if context.target_changed:
             return True
         # The threshold scales with the vehicle, because what it detects is
@@ -355,7 +291,7 @@ class BehaviorStateMachine:
         self._mode = mode
         self._entered_at = now
 
-    # -- targets -------------------------------------------------------------- #
+    # targets
     def _target_gap_for(self, mode: BehaviorMode, speed: float) -> float:
         """Desired gap in a given mode, at a given speed."""
         spec = self._SPECS[mode]
@@ -419,7 +355,7 @@ class BehaviorStateMachine:
             reason=f"{self._mode}:{reason}",
         )
 
-    # -- accessors ------------------------------------------------------------ #
+    # accessors
     @property
     def mode(self) -> BehaviorMode:
         return self._mode
@@ -445,17 +381,7 @@ class BehaviorStateMachine:
 
     @property
     def rapid_transitions(self) -> int:
-        """Transitions whose preceding state lasted less than ``_CHURN_DWELL_S``.
-
-        Total transition count is the wrong churn metric: an emergency stop
-        legitimately traverses PLATOON_FOLLOW -> EMERGENCY_BRAKE -> STANDSTILL
-        -> GAP_CLOSING -> PLATOON_FOLLOW and back as the platoon re-forms, each
-        state lasting seconds. That is progression, not oscillation, and
-        counting it as churn would penalise the machine for doing its job.
-
-        What actually indicates a mis-specified guard is *rapid* toggling, so
-        churn is measured as transitions out of a state that barely held.
-        """
+        """Transitions whose preceding state lasted less than ``_CHURN_DWELL_S``."""
         count = 0
         previous_t = None
         for record in self._transitions:

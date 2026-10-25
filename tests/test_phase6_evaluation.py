@@ -39,9 +39,7 @@ def _raises(exc_type, fn, *args, **kwargs) -> bool:
     return False
 
 
-# --------------------------------------------------------------------------- #
 # Statistics: validated against known distributions
-# --------------------------------------------------------------------------- #
 def test_t_interval_achieves_nominal_coverage_at_small_n():
     """The claim that justifies using t rather than the normal approximation."""
     rng = np.random.default_rng(0)
@@ -115,9 +113,7 @@ def test_summary_records_whether_it_bootstrapped():
     assert not summarise("x", [1.0, 2.0, 3.0]).bootstrapped
 
 
-# --------------------------------------------------------------------------- #
 # Paired comparison
-# --------------------------------------------------------------------------- #
 def test_paired_comparison_detects_a_known_shift():
     rng = np.random.default_rng(1)
     base = rng.normal(0.0, 1.0, 6)
@@ -175,9 +171,7 @@ def test_paired_comparison_drops_non_finite_pairs():
     assert result.n == 2
 
 
-# --------------------------------------------------------------------------- #
 # Experiment runner
-# --------------------------------------------------------------------------- #
 def _base() -> ConfigManager:
     return ConfigManager.load(_SCENARIOS / "phase3_steady_cruise.yaml")
 
@@ -272,9 +266,7 @@ def test_metric_series_is_empty_for_an_unknown_condition():
     assert runner.metric_series("a", "missing") == []
 
 
-# --------------------------------------------------------------------------- #
 # Sensor noise must vary with the repetition
-# --------------------------------------------------------------------------- #
 def test_repetitions_draw_different_sensor_noise():
     """Seeding radar noise from the vehicle role alone made every repetition
     identical, so repetitions measured nothing -- caught by an ablation
@@ -322,9 +314,7 @@ def test_repetitions_draw_different_sensor_noise():
     assert gap_trace(42) == gap_trace(42), "the same seed is not reproducible"
 
 
-# --------------------------------------------------------------------------- #
 # Ablation definitions
-# --------------------------------------------------------------------------- #
 def test_every_ablation_reverts_exactly_one_axis():
     """A study that changed two things at once would not attribute anything."""
     import importlib.util
@@ -370,23 +360,9 @@ def test_ablation_base_config_loads():
     assert config.leader.profile == "step", "a disturbance is needed for resolution"
 
 
-# --------------------------------------------------------------------------- #
 # Contract test across every config-selected component combination
-# --------------------------------------------------------------------------- #
 def test_every_component_combination_actually_runs():
-    """Every combination of the config-swappable components must execute.
-
-    An independent review raised the concern that components wired at runtime
-    from config strings could pass validation and then fail late on some
-    untested path. That is a legitimate worry for this design -- the estimator,
-    planner, controller and safety monitor are all selected by string -- and it
-    deserves a test rather than an argument.
-
-    3 estimators x 3 planners x 2 controllers x 2 governors = 36 combinations,
-    each run through a real pipeline rather than merely constructed. Validation
-    alone would not catch a component that builds and then misbehaves on its
-    first tick.
-    """
+    """Every combination of the config-swappable components must execute."""
     import itertools
 
     from platoon.agents.platoon import PlatoonPipeline

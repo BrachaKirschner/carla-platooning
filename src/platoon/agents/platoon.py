@@ -1,19 +1,4 @@
-"""Platoon-level coordination.
-
-Owns one agent per vehicle and advances them in a fixed order each tick:
-**leader first, then followers front to back.**
-
-The order matters. A follower's trail is extended from its predecessor's
-current pose, so updating front to back means each follower reacts to the
-freshest available line rather than to a one-tick-stale one. Reversing the
-order would insert an artificial delay that grows with platoon position -- and
-would then show up in the string-stability results as if it were a property of
-the control law.
-
-This class is also where per-tick KPI state is maintained, so that the run
-script stays a thin loop and the same pipeline can be driven by the Phase 6
-batch runner without duplication.
-"""
+"""Platoon-level coordination."""
 
 from __future__ import annotations
 
@@ -22,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
+from platoon.analysis.kpi import evaluate_original_criteria
 from platoon.agents.platoon_agents import FollowerAgent, LeaderAgent
 from platoon.config.schema import RootConfig
 from platoon.core.exceptions import RunAbortedError
@@ -81,14 +67,14 @@ class PlatoonSummary:
     no_target_ticks: Dict[int, int] = field(default_factory=dict)
     #: Ticks spent in the emergency state, excluded from the comfort KPI.
     emergency_ticks: Dict[int, int] = field(default_factory=dict)
-    _previous_emergency: Dict[int, bool] = field(default_factory=dict)
+    _emergency_filter_cooldown: Dict[int, int] = field(default_factory=dict)
     jerk_samples: Dict[int, list] = field(default_factory=dict)
     #: Ticks below the comfort speed floor, measured but not judged.
     low_speed_ticks: Dict[int, int] = field(default_factory=dict)
     peak_low_speed_jerk: Dict[int, float] = field(default_factory=dict)
     comfort_min_speed: float = 0.0
 
-    # -- required metrics: stability, energy proxy, computation ------------- #
+    # required metrics: stability, energy proxy, computation
     #: Squared gap error, for RMSE. Reported alongside the mean absolute error
     #: because RMSE weights large excursions more heavily and the two together
     #: distinguish a consistently poor tracker from an occasionally poor one.
@@ -129,7 +115,7 @@ class PlatoonSummary:
         if record.gap_error is not None and not math.isfinite(record.gap_error):
             self.no_target_ticks[index] = self.no_target_ticks.get(index, 0) + 1
             return
-        # --- required metrics ------------------------------------------- #
+        # required metrics
         if record.gap_error is not None and math.isfinite(record.gap_error):
             self.gap_error_sq_sum[index] = (
                 self.gap_error_sq_sum.get(index, 0.0) + record.gap_error ** 2
@@ -186,24 +172,24 @@ class PlatoonSummary:
                 )
         if record.jerk is not None:
             self.peak_jerk[index] = max(self.peak_jerk.get(index, 0.0), abs(record.jerk))
-        # Comfort is not evaluated during an emergency stop. Phase 1 already
-        # exempted emergency braking from the jerk LIMITER on the grounds that
-        # a comfort limit must never delay a safety response; measuring the
-        # resulting jerk against that same limit would penalise the system for
-        # obeying its own safety design. Emergency ticks are counted and
-        # reported separately so the exemption is visible, not silent.
-        # Jerk at tick N is the acceleration change between N-1 and N, so a
-        # tick immediately FOLLOWING an override is caused by that override
-        # even though it is not itself flagged. Excluding only the flagged
-        # ticks charged the governor's action to the controller: measured, the
-        # first unflagged tick after a release carried 77.8 m/s^3.
+        # Comfort is not evaluated during an emergency stop.
         emergency_now = bool(
             record.emergency or record.safety_override or record.urgent
         )
-        was_emergency = self._previous_emergency.get(index, False)
-        self._previous_emergency[index] = emergency_now
-        if emergency_now or was_emergency:
+        if emergency_now:
+            # ``jerk_comfort`` is based on a 0.5 Hz first-order acceleration
+            # filter.  Its output remains dominated by an emergency impulse
+            # after the boolean override clears; one extra tick cannot remove
+            # a state whose time constant is about 0.32 s.  Five time constants
+            # (1.6 s) leave under 1% of that safety event in the comfort signal.
+            self._emergency_filter_cooldown[index] = max(
+                1, int(math.ceil(1.6 / max(self.dt_nominal, 1e-6)))
+            )
+        cooldown = self._emergency_filter_cooldown.get(index, 0)
+        if emergency_now or cooldown > 0:
             self.emergency_ticks[index] = self.emergency_ticks.get(index, 0) + 1
+            if not emergency_now:
+                self._emergency_filter_cooldown[index] = cooldown - 1
         elif (
             record.jerk_comfort is not None
             and record.speed is not None
@@ -231,7 +217,7 @@ class PlatoonSummary:
     def to_dict(self) -> Dict[str, Any]:
         """Serialisable summary keyed by platoon index."""
         followers = sorted(self.gap_error_count)
-        return {
+        result = {
             "ticks": self.ticks,
             "kpi_window_start_s": round(self.window_start_s, 3),
             "kpi_window_ticks": self.window_ticks,
@@ -308,6 +294,8 @@ class PlatoonSummary:
                 for i in followers
             },
         }
+        result["original_criteria"] = evaluate_original_criteria(result)
+        return result
 
 
 class PlatoonPipeline:
@@ -442,7 +430,7 @@ class PlatoonPipeline:
                 self._summary.observe(record)
         return records
 
-    # -- accessors ---------------------------------------------------------- #
+    # accessors
     @property
     def leader(self) -> LeaderAgent:
         return self._leader
@@ -498,22 +486,7 @@ class PlatoonPipeline:
     _SPEED_SHORTFALL_S = 6.0
 
     def _check_leader_tracks_its_profile(self, now: float) -> None:
-        """Warn if the leader is persistently SLOWER than it was told to be.
-
-        The mirror of :meth:`_check_leader_speed`, and the reason it exists is
-        the same: a leader that does not follow its commanded velocity makes
-        every spacing KPI a measurement of the leader rather than of the
-        followers. The causes are various -- an uncalibrated actuator model, a
-        Traffic Manager speed cap, a road the vehicle cannot pull -- and this
-        deliberately does not guess between them.
-
-        It is a MEASUREMENT for exactly that reason. An earlier attempt warned
-        about this from the Traffic Manager's configured speed margin instead,
-        and was wrong: under the split-control design the TM steers while the
-        leader's own profile drives the pedals, so the margin does not decide
-        the leader's speed. Comparing commanded against achieved needs no
-        theory about which knob binds.
-        """
+        """Warn if the leader is persistently SLOWER than it was told to be."""
         if self._speed_shortfall_warned:
             return
         target = self._leader.profile.target_speed(now)

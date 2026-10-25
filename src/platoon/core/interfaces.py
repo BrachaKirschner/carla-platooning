@@ -1,15 +1,4 @@
-"""Structural interfaces for every swappable pipeline stage.
-
-``typing.Protocol`` is used rather than abstract base classes on purpose:
-implementations do not need to inherit from anything, so a controller can be
-written as a plain class (or even a closure-backed object) and still satisfy
-the interface. This keeps the ablation harness in Phase 6 trivial -- swapping
-``PIDLongitudinalController`` for ``CACCLongitudinalController`` is a config
-string change, with no inheritance graph to negotiate.
-
-Every protocol is ``@runtime_checkable`` so the composition root can assert
-wiring correctness at start-up rather than failing mid-run.
-"""
+"""Structural interfaces for every swappable pipeline stage."""
 
 from __future__ import annotations
 
@@ -61,9 +50,7 @@ class Resettable(Protocol):
     def reset(self) -> None: ...
 
 
-# --------------------------------------------------------------------------- #
 # Sensing (Phase 2)
-# --------------------------------------------------------------------------- #
 @runtime_checkable
 class Sensor(Protocol):
     """A CARLA sensor wrapper exposing its latest timestamped measurement."""
@@ -78,9 +65,7 @@ class Sensor(Protocol):
     def destroy(self) -> None: ...
 
 
-# --------------------------------------------------------------------------- #
 # Communication (Phase 3)
-# --------------------------------------------------------------------------- #
 @runtime_checkable
 class V2VChannel(Protocol):
     """Simulated V2V medium: latency, jitter and loss.
@@ -99,9 +84,7 @@ class V2VChannel(Protocol):
     def status(self, receiver_id: int, now: float) -> CommStatus: ...
 
 
-# --------------------------------------------------------------------------- #
 # Estimation (Phase 3)
-# --------------------------------------------------------------------------- #
 @runtime_checkable
 class StateEstimator(Protocol):
     """Fuses asynchronous sensor and V2V data into one time-aligned state."""
@@ -121,9 +104,7 @@ class StateEstimator(Protocol):
         ...
 
 
-# --------------------------------------------------------------------------- #
 # Decision (Phase 5)
-# --------------------------------------------------------------------------- #
 @runtime_checkable
 class SpacingPolicy(Protocol):
     """Maps ego speed to the desired bumper-to-bumper gap.
@@ -173,9 +154,7 @@ class SafetyMonitor(Protocol):
         ...
 
 
-# --------------------------------------------------------------------------- #
 # Control (Phase 4)
-# --------------------------------------------------------------------------- #
 @runtime_checkable
 class LongitudinalController(Protocol):
     """Gap regulation. Returns a *desired acceleration*, not a throttle value.
@@ -229,9 +208,7 @@ class ControlMapper(Protocol):
     ) -> ControlCommand: ...
 
 
-# --------------------------------------------------------------------------- #
 # Telemetry
-# --------------------------------------------------------------------------- #
 @runtime_checkable
 class TelemetrySink(Protocol):
     """Destination for per-tick records."""

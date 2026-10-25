@@ -1,9 +1,4 @@
-"""Simulated V2V communication.
-
-CARLA models no communication, so the channel, its impairments and the message
-schedule are all defined here. Every stochastic element is seeded from the
-master seed, so a degradation sweep is reproducible.
-"""
+"""Simulated V2V communication."""
 
 from __future__ import annotations
 

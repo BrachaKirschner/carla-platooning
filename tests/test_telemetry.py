@@ -36,9 +36,7 @@ def _record(tick: int = 0, **kwargs) -> TelemetryRecord:
     return TelemetryRecord(**defaults)
 
 
-# --------------------------------------------------------------------------- #
 # Schema
-# --------------------------------------------------------------------------- #
 def test_schema_covers_every_kpi_signal():
     """Declared in full up front so logs from all phases share one schema."""
     required = {
@@ -62,9 +60,7 @@ def test_record_rounds_floats_below_sensor_resolution():
     assert row["gap"] == 20.123457
 
 
-# --------------------------------------------------------------------------- #
 # DataLogger
-# --------------------------------------------------------------------------- #
 def test_csv_round_trip_preserves_values_and_column_order():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "telemetry.csv"
@@ -129,9 +125,7 @@ def test_close_is_idempotent():
         assert logger.closed
 
 
-# --------------------------------------------------------------------------- #
 # EventLogger
-# --------------------------------------------------------------------------- #
 def test_events_are_written_as_independently_valid_json_lines():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "events.jsonl"
@@ -148,9 +142,7 @@ def test_events_are_written_as_independently_valid_json_lines():
         assert entries[1]["ttc"] == 0.8
 
 
-# --------------------------------------------------------------------------- #
 # RunContext
-# --------------------------------------------------------------------------- #
 def test_run_directory_embeds_experiment_and_config_hash():
     with tempfile.TemporaryDirectory() as tmp:
         run = RunContext.create(tmp, "steady_cruise", "a1b2c3d4")
@@ -206,17 +198,9 @@ def test_concurrent_runs_do_not_collide():
         assert a.run_dir != b.run_dir
 
 
-# --------------------------------------------------------------------------- #
 # Log file lifecycle
-# --------------------------------------------------------------------------- #
 def test_log_file_handler_is_closed_when_a_run_ends():
-    """A leaked handler makes the run directory undeletable on Windows.
-
-    POSIX allows unlinking an open file, so this defect was invisible on Linux
-    while failing 35 tests on Windows with `PermissionError: [WinError 32]`.
-    The assertion is therefore on the *handler*, not on directory removal, so
-    it catches the fault on every platform.
-    """
+    """A leaked handler makes the run directory undeletable on Windows."""
     import logging
 
     from fakes import fake_carla
@@ -263,13 +247,7 @@ def test_close_log_file_is_idempotent():
 
 
 def test_an_abandoned_run_is_still_finalised():
-    """A run that dies abruptly must not claim to be still running.
-
-    Observed live: a timeout during map reload left `metadata.json` reporting
-    `status: running` permanently. An artefact that describes itself as in
-    progress cannot be distinguished from one that genuinely is, which makes a
-    directory of runs unusable as an experimental record.
-    """
+    """A run that dies abruptly must not claim to be still running."""
     import atexit
 
     from platoon.telemetry.run_context import RunContext
