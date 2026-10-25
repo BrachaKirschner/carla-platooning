@@ -22,7 +22,7 @@ predecessor's acceleration.
 
 Every synchronous simulation tick uses the same order:
 
-1. poll radar, IMU, GNSS, and collision sensors;
+1. poll the selected ranging sensor (radar or LiDAR), IMU, GNSS, and collision sensors;
 2. transmit and receive V2V messages;
 3. estimate ego and predecessor state;
 4. choose the target gap, target speed, and behaviour mode;
@@ -163,23 +163,24 @@ the default because it was unstable under the tested leader speed change.
 
 | Metric | Constant distance | Time headway |
 |---|---:|---:|
-| mean absolute gap error | 49.92 ± 0.67 m | 0.098 ± 0.001 m |
-| peak absolute gap error | 117.75 ± 0.10 m | 0.629 ± 0.006 m |
-| minimum gap | 3.00 ± 2.76 m | 17.56 ± 0.01 m |
-| safety interventions per run | 310.2 ± 45.2 | 0 |
-| peak deceleration | 7.72 m/s² | 1.82 m/s² |
+| mean absolute gap error | 30.30 ± 3.74 m | 0.746 ± 0.519 m |
+| peak absolute gap error | 84.92 ± 10.10 m | 13.04 ± 4.37 m |
+| minimum gap | -2.71 ± 5.76 m | 13.36 ± 2.73 m |
+| safety interventions per run | 274.4 ± 97.0 | 3.8 ± 10.5 |
+| peak deceleration | 7.10 m/s² | 1.57 m/s² |
 
 The time-headway policy is therefore used for the main controller experiments.
 The required 30 m case remains available as a comparison.
 
 ### 3.2 Sensor choice
 
-The brief specifies LiDAR. The final follower estimation path uses radar. Radar
-directly provides range and range rate, which are the two main longitudinal
-measurements. LiDAR support is partly implemented in the schema and association
-code, but it is not connected to the final estimator. This means the project
-does not fully meet the LiDAR requirement. It also limits the evaluation of
-occlusion and dense lateral geometry.
+The brief specifies LiDAR. The follower estimator supports either radar or
+LiDAR through the same configuration field. Radar remains the main fused path
+because it directly provides range and range rate. The LiDAR path clusters
+height-filtered points and derives range rate from consecutive range estimates,
+which is noisier than a direct Doppler measurement. The named
+`phase2_lidar_steady_cruise.yaml` scenario changes only the ranging source, so it
+forms a controlled comparison with the radar Phase 2 scenario.
 
 GNSS is logged, and IMU acceleration and yaw rate are used, but ego pose comes
 from the simulator. Full GNSS/IMU dead reckoning is outside the project scope.
@@ -246,6 +247,20 @@ During a total V2V outage from 40 s to 55 s, the followers increased their
 headway from 0.6 s to 1.4 s and returned after communication recovered. Under
 30% burst loss, V2V remained usable on 90.9% and 93.4% of follower ticks.
 
+The live radar/LiDAR comparison on Town04 used the same three-truck
+steady-cruise condition and spawn point:
+
+| Source | Worst gap-estimate RMS | Association | Worst mean absolute control error | Phase result |
+|---|---:|---:|---:|---:|
+| radar | 0.1668 m | 100% | 0.454 m | 5/6 |
+| LiDAR | 0.1140 m | 100% | 0.296 m | 5/6 |
+
+Both missed the unchanged 1.0 m/s³ comfort-jerk limit: radar reached
+1.51 m/s³ and LiDAR 1.46 m/s³. LiDAR range-rate RMS was also higher
+(0.2677-0.3446 m/s) because it is estimated by differencing scans. These results
+show that the LiDAR control path works, while also showing why radar remains the
+main longitudinal sensor.
+
 ### 5.3 String stability
 
 The final controlled experiment used five vehicles, 80 km/h, a 0.6 s headway,
@@ -286,28 +301,42 @@ Five paired repetitions were used for each condition.
 
 | Comparison | Main result |
 |---|---|
-| ground truth vs radar | radar added about 0.072 m mean absolute gap error |
-| ACC vs CACC | peak gap error fell from 2.648 m to 0.627 m |
-| constant distance vs time headway | peak gap error fell from 117.75 m to 0.627 m |
-| fixed planner vs FSM on a benign step | no practically meaningful difference |
-| no governor vs TTC governor under hard braking | minimum gap rose from 2.63 m to 3.07 m, but the interval was wide |
+| ground truth vs radar | radar increased mean absolute gap error from 0.0072 m to 0.0495 m |
+| radar vs radar+V2V | no detectable difference at steady cruise with feedforward disabled |
+| ACC vs CACC | peak gap error fell from 65.90 m to 13.04 m |
+| constant distance vs time headway | peak gap error fell from 84.92 m to 13.04 m; interventions fell from 274.4 to 3.8 |
+| fixed planner vs FSM on a benign step | no detectable difference in mean or peak gap error |
+| no governor vs TTC governor under hard braking | minimum gap rose from -0.75 m to 2.98 m, while mean gap error increased from 10.43 m to 13.93 m |
 
 The planner result is expected for a normal leader step because the FSM remains
 in its ordinary following state. Its useful behaviour is shown by the cut-in
 and emergency scenarios.
 
+The perception arms use the Phase 3 steady-cruise base. This is deliberate:
+under the disturbed ablation base, estimator noise made the safety governor
+activate at different times, so the control-error difference could not be
+attributed to perception alone. In the corrected study, radar gap-estimate RMS
+was 0.0086 m and all arms had zero safety interventions. Fused V2V did not
+improve this constant-speed case because gap remains radar-derived and the
+predecessor acceleration is nearly zero; its disturbance benefit is measured
+separately by the feedforward study.
+
 ### 5.6 Live CARLA acceptance results
 
-These runs used CARLA 0.9.16 and Town04 on 21-22 October 2026.
+These runs used CARLA 0.9.16 and Town04. The table lists the current completion
+campaign from 25 October 2026; earlier retained runs are used only where stated.
 
 | Run | Result | Selected measurements | Saved run |
 |---|---:|---|---|
-| Phase 0 infrastructure | 10/10 | 300 clean 20 Hz ticks; all actors removed | `20261021-191217_phase0_foundation_7569ce65` |
-| Phase 1 steady cruise | 25/25 | mean gap error 0.143/0.156 m; max cross-track 0.30/0.33 m | `20261022-150825_phase1_steady_cruise_23c8830c` |
-| Phase 3 radar + V2V | 5/5 | gap RMSE 0.165/0.145 m; V2V use 100% | `20261022-220012_phase3_steady_cruise_0e271b4e` |
-| Phase 5 normal following | 4/4 | minimum gap 20.72 m; jerk p99 0.98 m/s³ | `20261022-220211_phase5_fsm_cruise_750795cc` |
-| Phase 5 cut-in | 5/5 | detection 0.35 s; minimum gap 4.50 m | `20261022-220941_phase5_cutin_9b091834` |
-| Phase 5 emergency brake | 5/5 | reaction 250 ms; minimum gap 9.30 m | `20261022-221220_phase5_emergency_brake_c3951bee` |
+| Phase 0 infrastructure | 11/11 | two 300-tick runs; 277 deterministic samples identical; zero actors left | `20261025-131721_phase0_foundation_2d3d3af2` |
+| Phase 1 steady cruise | 8/8 | mean absolute gap error 0.144/0.158 m; 100% within ±10 m | `20261025-131255_phase1_steady_cruise_6979a461` |
+| Phase 2 radar | 5/6 | 100% association; gap RMS 0.167/0.147 m; comfort jerk failed | `20261025-131315_phase2_steady_cruise_d718f77f` |
+| Phase 2 LiDAR | 5/6 | 100% association; gap RMS 0.114/0.112 m; comfort jerk failed | `20261025-131337_phase2_lidar_steady_cruise_fef45200` |
+| Phase 3 radar + V2V | 5/5 | gap RMS 0.167/0.146 m; V2V used on 100% of ticks | `20261025-131407_phase3_steady_cruise_a7b2e067` |
+| Phase 3 total V2V outage | 6/6 | four expected transitions; minimum gap 21.30 m | `20261025-131431_phase3_steady_cruise_7c2baac2` |
+| Phase 5 cut-in | 5/5 | detection 0.35 s; minimum gap 4.50 m; TTC 2.43 s | `20261025-131453_phase5_cutin_ace6dac2` |
+| Phase 5 emergency brake | 5/5 | reaction 250 ms; minimum gap 9.30 m; TTC 1.35 s | `20261025-131514_phase5_emergency_brake_c9d87220` |
+| fuel/control-effort proxy | target failed | throttle variance 32.69% lower; speed variance 6.64% lower | `20261025-131624_phase1_sine_excitation_87817574` |
 
 The live Phase 4 run is archived but is not a valid frequency-response result.
 Its measured gains were 1.241 for ACC and 1.480 for CACC. Pedal saturation was
@@ -319,9 +348,32 @@ from Section 4, so they cannot confirm or reject live string stability.
 A live actuator calibration was also rejected because its held-out RMS error
 was 0.7229 m/s², worse than the existing model's 0.7136 m/s².
 
+### 5.7 Original proposal criteria
+
+The phase exit criteria diagnose individual subsystems. The following table
+instead applies the thresholds exactly as written in the original presentation.
+No threshold was changed to turn a result into a pass.
+
+| Original criterion | CARLA measurement | Result |
+|---|---|---:|
+| mean gap error < 2 m and peak < 5 m | steady cruise: worst mean absolute 0.158 m, worst peak 0.296 m | pass |
+| braking reaction < 300 ms | emergency braking: 250 ms | pass |
+| throttle and speed variance 5-10% lower | 32.69% and 6.64% lower respectively | **fail** |
+| acceleration < 2 m/s² and raw jerk < 1 m/s³ | steady cruise: 0.18 m/s² and 1.53 m/s³ | **fail** |
+| zero collisions and TTC always > 1 s | zero collisions; worst cut-in/emergency TTC 1.35 s | pass |
+| within 10 m of target gap at least 98% | steady cruise: 100% for both followers | pass |
+| no disruption of nearby traffic (optional) | general traffic was not simulated | not measured |
+
+The phase-specific comfort check uses band-limited acceleration and excludes
+emergency intervention samples; this is useful for controller diagnosis, but it
+is not substituted for the proposal's unqualified raw-jerk threshold above.
+Likewise, the fuel experiment is a relative control-effort proxy. CARLA does not
+provide a validated fuel-flow or aerodynamic drafting model, so the project does
+not claim a physical fuel saving.
+
 ## 6. Verification
 
-`python tests/run_tests.py` currently runs 373 tests. They cover configuration,
+`python tests/run_tests.py` currently runs 386 tests. They cover configuration,
 geometry, controllers, perception, communication, safety, telemetry, statistics,
 and complete offline scenarios.
 
@@ -342,15 +394,24 @@ Figures in `docs/figures/` are generated by
   scenarios use online adaptation, but the coefficients should not be presented
   as a CARLA identification.
 - Low-frequency stability below 0.0667 Hz has not been achieved.
-- LiDAR is not connected to the follower estimator.
+- LiDAR is connected and evaluated, but its range rate is obtained by finite
+  differencing and its live comfort-jerk result misses the target.
 - Lateral breadcrumbs and ego pose use simulator state.
 - General traffic, adverse weather, and occlusion are not evaluated.
 - The communication model omits interference, congestion, distance-dependent
   loss, and message authentication.
+- CARLA does not model validated truck drafting or fuel flow. The reported fuel
+  result is a control-effort proxy and failed the original combined target.
 - The ablations vary one factor at a time and use only five repetitions.
 - CARLA behaviour can vary between simulator sessions and hardware. Phase 0
   detects the observed low-throttle stall and aborts rather than recording a
   misleading result.
 
-The next useful work is a live actuator calibration on stable hardware followed
-by a Phase 4 run on a purpose-built straight OpenDRIVE map.
+Traffic-light handling, general ambient traffic, leader route changes, and true
+dynamic joining/leaving were proposal extensions rather than central follower
+control requirements. They were not added because doing so would broaden the
+project substantially without strengthening the evaluated gap-control, sensing,
+V2V-fallback, cut-in, or emergency-braking conclusions.
+
+The next useful research extension is a live Phase 4 run on a purpose-built
+straight OpenDRIVE map, followed by testing at additional speeds and headways.

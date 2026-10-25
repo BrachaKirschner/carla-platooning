@@ -47,7 +47,7 @@ On the current baseline the expected totals are:
 
 | Check | Expected |
 |---|---:|
-| automated tests | 373/373 |
+| automated tests | 386/386 |
 | verification claims | 35/35 |
 
 Runtime depends on the machine and is normally several minutes.
@@ -60,9 +60,11 @@ python scripts/run_phase0_smoke.py --offline
 python scripts/calibrate_throttle.py --offline
 python scripts/run_phase1.py --offline
 python scripts/run_phase2.py --offline
+python scripts/run_phase2.py --offline --config configs/scenarios/phase2_lidar_steady_cruise.yaml
 python scripts/run_phase3.py --offline
 python scripts/run_phase4.py --offline
 python scripts/run_phase5.py --offline
+python scripts/run_fuel_proxy.py --offline
 python scripts/run_ablations.py --offline --repetitions 5
 python scripts/make_figures.py
 ```
@@ -75,6 +77,7 @@ python scripts/run_phase1.py --offline --config configs/scenarios/brief_constant
 python scripts/run_phase3.py --offline --config configs/scenarios/phase3_v2v_loss.yaml --outage 40 55
 python scripts/run_phase5.py --offline --config configs/scenarios/phase5_cutin.yaml
 python scripts/run_phase5.py --offline --config configs/scenarios/phase5_emergency_brake.yaml
+python scripts/run_fuel_proxy.py --offline --set simulation.max_ticks=620
 ```
 
 ## Expected offline measurements
@@ -90,8 +93,9 @@ is approximately:
 | ACC worst pairwise string gain | 1.074 |
 | CACC worst pairwise string gain | 0.993 |
 | CACC worst comfort jerk | 0.71 m/s³ |
-| constant-distance safety interventions | about 310 per run |
-| ACC to CACC peak gap error | 2.65 m to 0.63 m |
+| radar perception cost in steady cruise | mean absolute gap error 0.0072 m to 0.0495 m |
+| constant-distance to time-headway interventions | 274.4 to 3.8 per run |
+| ACC to CACC peak gap error | 65.90 m to 13.04 m |
 
 The Phase 4 result applies to the controlled offline experiment described in
 [REPORT.md](REPORT.md), not to the invalid Town04 live frequency-response run.
@@ -136,10 +140,13 @@ Run the live acceptance scenarios:
 
 ```bash
 python scripts/diagnose_full.py
+python scripts/run_phase2.py --config configs/scenarios/phase2_lidar_steady_cruise.yaml
 python scripts/run_phase3.py
+python scripts/run_phase3.py --outage 18 25 --set simulation.max_ticks=650
 python scripts/run_phase5.py
 python scripts/run_phase5.py --config configs/scenarios/phase5_cutin.yaml
 python scripts/run_phase5.py --config configs/scenarios/phase5_emergency_brake.yaml
+python scripts/run_fuel_proxy.py --set simulation.max_ticks=620
 ```
 
 Run the ACC/CACC comparison with:
@@ -201,3 +208,9 @@ criteria.
 The archived live Phase 4 runs fail the experiment's validity checks because of
 route disturbances and actuator saturation. They should not be quoted as valid
 string-stability measurements.
+
+The fuel script uses the leader as an identically modelled, non-following
+reference and compares it with all followers over the same dynamic run. Its
+throttle variance, speed variance, and positive tractive-effort values are
+relative control-effort proxies. They are not litres of fuel and do not model
+aerodynamic drafting.

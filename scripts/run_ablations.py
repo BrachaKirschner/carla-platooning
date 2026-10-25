@@ -107,6 +107,12 @@ STUDIES: Dict[str, Tuple[str, List[Condition]]] = {
     ),
 }
 
+# Perception must be compared in a benign condition.  On the disturbed Phase 6
+# base, different estimator noise can trigger the nonlinear safety governor at
+# different times; the resulting control errors then measure both perception
+# and emergency intervention.  All other studies retain the disturbed base.
+_PERCEPTION_BASE = _ROOT / "configs" / "scenarios" / "phase3_steady_cruise.yaml"
+
 
 def _offline_context():
     sys.path.insert(0, str(_ROOT / "tests"))
@@ -239,6 +245,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--config",
         default=str(_ROOT / "configs" / "scenarios" / "phase6_ablation_base.yaml"),
+        help="disturbance base used by every study except perception",
+    )
+    parser.add_argument(
+        "--perception-config",
+        default=str(_PERCEPTION_BASE),
+        help="benign base used to isolate the perception study",
     )
     parser.add_argument("--study", action="append", default=[],
                         choices=sorted(STUDIES), help="default: all")
@@ -285,7 +297,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     with context:
         for study in selected:
             question, conditions = STUDIES[study]
-            runner = ExperimentRunner(base, _execute, repetitions=repetitions)
+            study_base = base
+            if study == "perception":
+                try:
+                    study_base = ConfigManager.load(
+                        args.perception_config, set_args=overrides
+                    )
+                except PlatoonError as exc:
+                    print(f"{RED}perception configuration error:{RESET} {exc}")
+                    return 2
+                print(
+                    f"{DIM}  perception base: "
+                    f"{study_base.config.experiment.name} ({study_base.hash}){RESET}"
+                )
+            runner = ExperimentRunner(study_base, _execute, repetitions=repetitions)
 
             def progress(name: str, done: int, total: int) -> None:
                 print(f"\r{DIM}  running {study}: {name} "

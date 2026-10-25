@@ -46,7 +46,9 @@ worse. The saved coefficients therefore remain an offline fit.
 - The valid Phase 4 result is offline.
 - A reportable live sweep needs a long straight map and less than 1% saturation.
 - The controller is not stable at the exploratory 0.05 Hz point.
-- LiDAR is not connected to the final estimator.
+- LiDAR is connected through a selectable Phase 2 scenario. Its live range
+  estimate passed, while its comfort-jerk result missed the target; see the
+  final report for the radar/LiDAR comparison.
 - Ego pose and lateral breadcrumbs use simulator state.
 - General traffic, V2V security, radio interference, and adverse weather are
   outside the evaluated scope.

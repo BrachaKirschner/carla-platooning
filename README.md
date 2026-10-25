@@ -2,7 +2,7 @@
 
 This project implements a platoon with one leader and up to four follower
 vehicles. Each follower controls its distance and steering relative to the
-vehicle ahead. The system includes radar perception, simulated vehicle-to-vehicle
+vehicle ahead. The system includes radar and LiDAR perception, simulated vehicle-to-vehicle
 (V2V) communication, Cooperative Adaptive Cruise Control (CACC), Pure Pursuit
 steering, tactical behaviour, and an independent safety controller.
 
@@ -15,7 +15,7 @@ Offline results and live CARLA results are reported separately.
 - PID longitudinal control with anti-windup and jerk limiting
 - CACC predecessor-acceleration feedforward
 - Pure Pursuit path tracking
-- radar target association and Kalman filtering
+- selectable radar or LiDAR target association and Kalman filtering
 - latency, jitter, burst loss, and outages in the V2V channel
 - radar/V2V state fusion
 - cut-in, communication-loss, and emergency-braking behaviour
@@ -82,10 +82,12 @@ Common scenarios:
 python scripts/run_phase1.py
 python scripts/run_phase1.py --config configs/scenarios/phase1_leader_step.yaml
 python scripts/run_phase2.py
+python scripts/run_phase2.py --config configs/scenarios/phase2_lidar_steady_cruise.yaml
 python scripts/run_phase3.py --config configs/scenarios/phase3_v2v_loss.yaml --outage 40 55
 python scripts/run_phase4.py
 python scripts/run_phase5.py --config configs/scenarios/phase5_cutin.yaml
 python scripts/run_phase5.py --config configs/scenarios/phase5_emergency_brake.yaml
+python scripts/run_fuel_proxy.py
 ```
 
 Add `--offline` to run with the in-memory model instead of CARLA. For example:
@@ -116,7 +118,7 @@ python tests/run_tests.py
 python scripts/verify_all.py
 ```
 
-The current offline baseline is 373 passing tests and 35 reproduced verification
+The current offline baseline is 386 passing tests and 35 reproduced verification
 claims. Full commands, expected output, seeds, and live-CARLA notes are in
 [docs/REPRODUCE.md](docs/REPRODUCE.md).
 
@@ -150,8 +152,10 @@ A gain above 1 means a disturbance grows between adjacent vehicles. The offline
 experiment therefore finds ACC string-unstable and CACC string-stable over the
 tested band.
 
-Live CARLA acceptance runs pass for infrastructure, steady cruise, radar/V2V,
-cut-in, and emergency braking. The live Phase 4 frequency-response run is not a
+Live CARLA acceptance runs pass for infrastructure, steady cruise, fused
+radar/V2V, V2V loss, cut-in, and emergency braking. Both radar and LiDAR maintain
+100% target association in the recorded steady-cruise runs, although each misses
+the 1.0 m/s³ comfort-jerk target. The live Phase 4 frequency-response run is not a
 valid string-stability measurement: Town04 introduces a large interchange
 disturbance and the vehicles spend too much time at actuator saturation. Its
 measured gains (1.241 for ACC and 1.480 for CACC) are retained as failed
@@ -164,10 +168,10 @@ The assignment's 30 m constant-distance policy is implemented in
 a leader speed change, so the main controller uses constant time headway. Both
 results are reported.
 
-The assignment requested LiDAR perception. The implemented control path uses
-radar because it directly measures range and range rate. A LiDAR configuration
-and association implementation exist, but LiDAR is not connected to the final
-follower estimator. This is a deviation from the brief.
+The assignment requested LiDAR perception. A selectable LiDAR follower path is
+implemented in `phase2_lidar_steady_cruise.yaml`; radar remains the main fused
+configuration because it measures range rate directly. The live comparison and
+its limitations are reported rather than treating the two sensors as equivalent.
 
 Other limitations are:
 
@@ -179,7 +183,9 @@ Other limitations are:
 - ego pose and the lateral breadcrumb path use simulator state;
 - the V2V model does not include radio interference, congestion, or security;
 - only a scripted cut-in vehicle is used; general surrounding traffic is not
-  evaluated.
+  evaluated;
+- CARLA has no validated drafting or fuel-flow model, so fuel efficiency is
+  evaluated only as the proposal's throttle/speed-variation proxy.
 
 ## Repository layout
 

@@ -8,7 +8,7 @@ source of the follower state and the enabled control features.
 |---|---|
 | 0 | connection, spawning, timing, and cleanup only |
 | 1 | control using simulator ground truth |
-| 2 | radar perception |
+| 2 | selectable radar or LiDAR perception |
 | 3 | radar and V2V fusion |
 | 4 | ACC compared with CACC under sinusoidal excitation |
 | 5 | tactical states for cut-ins, outages, and emergencies |
@@ -35,8 +35,11 @@ the rear with the ACC baseline.
 
 ### Phase 2
 
-The motion should be close to Phase 1, but the controller uses radar estimates.
-The useful console values are gap-estimate RMS error and association rate.
+The motion should be close to Phase 1, but the controller uses measured range.
+The default uses radar; `phase2_lidar_steady_cruise.yaml` selects the LiDAR path.
+The useful console values are gap-estimate RMS error, range-rate RMS error, and
+association rate. LiDAR range rate is derived from consecutive scans rather than
+measured directly.
 
 ### Phase 3
 

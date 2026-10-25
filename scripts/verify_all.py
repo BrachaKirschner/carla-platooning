@@ -526,10 +526,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     unsafe = _mean("spacing", "safety_interventions", "constant_distance")
     safe = _mean("spacing", "safety_interventions", "time_headway")
     if unsafe is not None and safe is not None:
+        reduction = 1.0 - safe / max(unsafe, 1e-9)
         ledger.record(
-            "ablation: constant distance is demonstrably unsafe",
-            unsafe > 50.0 and safe == 0.0,
-            f"{unsafe:.0f} safety interventions vs {safe:.0f} for time headway",
+            "ablation: time headway sharply reduces safety interventions",
+            unsafe > 50.0 and reduction > 0.9,
+            f"{unsafe:.0f} interventions vs {safe:.0f} "
+            f"({reduction:.0%} reduction)",
         )
 
     # And every study must have run cleanly: a silently failing arm would

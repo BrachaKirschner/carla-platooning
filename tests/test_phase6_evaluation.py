@@ -360,6 +360,21 @@ def test_ablation_base_config_loads():
     assert config.leader.profile == "step", "a disturbance is needed for resolution"
 
 
+def test_perception_ablation_uses_a_benign_dedicated_base():
+    """Safety-governor activation would confound the estimator comparison."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "run_ablations", Path(DEFAULT_CONFIG).parents[1] / "scripts" / "run_ablations.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    manager = ConfigManager.load(module._PERCEPTION_BASE)
+    assert manager.config.experiment.scenario == "steady_cruise"
+    assert manager.config.control.safety_monitor == "ttc"
+
+
 # Contract test across every config-selected component combination
 def test_every_component_combination_actually_runs():
     """Every combination of the config-swappable components must execute."""
