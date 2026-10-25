@@ -200,8 +200,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     report = Report()
 
+    # Phase 0 is an infrastructure smoke test.  The project-wide default is a
+    # five-minute experiment (6000 ticks), which made this command run for ten
+    # simulated minutes because it also repeats the run for determinism.  A
+    # short 15 s run is enough to exercise connection, spawning, telemetry and
+    # teardown.  An explicit CLI value still wins when a longer soak is wanted.
+    overrides = list(args.overrides)
+    if not any(item.startswith("simulation.max_ticks=") for item in overrides):
+        overrides.append("simulation.max_ticks=300")
+
     try:
-        manager = ConfigManager.load(args.config, set_args=args.overrides)
+        manager = ConfigManager.load(args.config, set_args=overrides)
     except PlatoonError as exc:
         print(f"{RED}configuration error:{RESET} {exc}")
         return 2

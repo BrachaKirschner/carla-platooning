@@ -37,6 +37,8 @@ def evaluate_original_criteria(
     *,
     reaction_time_s: Optional[float] = None,
     fuel_proxy_improvement_percent: Optional[float] = None,
+    fuel_throttle_variance_improvement_percent: Optional[float] = None,
+    fuel_speed_variance_improvement_percent: Optional[float] = None,
 ) -> dict[str, dict[str, Any]]:
     """Evaluate the proposal's KPIs without substituting easier thresholds.
 
@@ -74,6 +76,30 @@ def evaluate_original_criteria(
     min_ttc = min(finite_ttc, default=None)
     collisions = list(summary.get("collisions", []))
 
+    separate_fuel_metrics = (
+        fuel_throttle_variance_improvement_percent is not None
+        and fuel_speed_variance_improvement_percent is not None
+    )
+    if separate_fuel_metrics:
+        fuel_passed = (
+            MIN_FUEL_PROXY_IMPROVEMENT_PERCENT
+            <= fuel_throttle_variance_improvement_percent
+            <= MAX_FUEL_PROXY_IMPROVEMENT_PERCENT
+            and MIN_FUEL_PROXY_IMPROVEMENT_PERCENT
+            <= fuel_speed_variance_improvement_percent
+            <= MAX_FUEL_PROXY_IMPROVEMENT_PERCENT
+        )
+    elif fuel_proxy_improvement_percent is not None:
+        # Retained for compatibility with older stored analyses that reported
+        # one pre-combined value.
+        fuel_passed = (
+            MIN_FUEL_PROXY_IMPROVEMENT_PERCENT
+            <= fuel_proxy_improvement_percent
+            <= MAX_FUEL_PROXY_IMPROVEMENT_PERCENT
+        )
+    else:
+        fuel_passed = None
+
     return {
         "gap_control": {
             "passed": have_followers
@@ -89,14 +115,14 @@ def evaluate_original_criteria(
             "criterion": "< 0.300 s in braking events",
         },
         "fuel_efficiency_proxy": {
-            "passed": (
-                None
-                if fuel_proxy_improvement_percent is None
-                else MIN_FUEL_PROXY_IMPROVEMENT_PERCENT
-                <= fuel_proxy_improvement_percent
-                <= MAX_FUEL_PROXY_IMPROVEMENT_PERCENT
-            ),
+            "passed": fuel_passed,
             "observed_improvement_percent": fuel_proxy_improvement_percent,
+            "observed_throttle_variance_improvement_percent": (
+                fuel_throttle_variance_improvement_percent
+            ),
+            "observed_speed_variance_improvement_percent": (
+                fuel_speed_variance_improvement_percent
+            ),
             "criterion": "5-10% lower throttle/speed variation than solo drive",
         },
         "smoothness": {

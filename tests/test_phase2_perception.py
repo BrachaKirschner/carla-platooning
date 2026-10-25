@@ -203,6 +203,64 @@ def test_lidar_rejects_ego_cab_returns_before_selecting_predecessor():
     assert result.target.longitudinal > 23.0
 
 
+def test_lidar_scenario_selects_lidar_end_to_end():
+    """The shipped ablation must wire LiDAR into the follower estimator."""
+    scenario = _SCENARIOS / "phase2_lidar_steady_cruise.yaml"
+    manager = ConfigManager.load(str(scenario))
+    cfg = manager.config
+
+    assert cfg.estimation.estimator == "sensor"
+    assert cfg.estimation.perception_source == "lidar"
+    assert cfg.sensors.lidar.enabled
+    assert not cfg.sensors.radar.enabled
+
+    with using_carla_module(fake_carla):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = ConfigManager.load(
+                str(scenario),
+                set_args=[
+                    f"logging.output_root={tmp}",
+                    "simulation.max_ticks=80",
+                    "simulation.warmup_ticks=5",
+                    "logging.console_level=CRITICAL",
+                ],
+            )
+            with SimulationManager(manager) as sim:
+                suites = {
+                    vehicle.id: attach_sensors(
+                        sim.world,
+                        sim._registry,
+                        vehicle,
+                        manager.config.sensors,
+                        noise_seed=sim.seeds.seed_for("lidar_test"),
+                    )
+                    for vehicle in sim.vehicles
+                }
+                sim.tick()
+                pipeline = PlatoonPipeline(
+                    sim.vehicles,
+                    manager.config,
+                    carla_map=sim.world.get_map(),
+                    profile_start_time=sim.clock.sim_time,
+                    traffic_manager=sim.traffic_manager,
+                    sensor_suites=suites,
+                )
+
+                associated = False
+                while sim.should_continue():
+                    records = pipeline.tick(sim.tick())
+                    associated |= any(
+                        record.platoon_index > 0 and bool(record.target_associated)
+                        for record in records
+                    )
+
+                assert associated, "LiDAR never produced a predecessor track"
+                assert all(
+                    agent.estimator._perception_source == "lidar"
+                    for agent in pipeline.followers
+                )
+
+
 # Radar sign convention -- measured, never assumed
 def test_unresolved_sign_never_reaches_the_controller():
     """An unverified sign is less safe than temporarily omitting range rate."""

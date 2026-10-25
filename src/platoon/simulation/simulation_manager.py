@@ -66,7 +66,25 @@ class SimulationManager:
 
     # setup
     def setup(self) -> "SimulationManager":
-        """Bring the whole stack up. Safe to call once."""
+        """Bring the whole stack up, cleaning partial state if setup fails.
+
+        Python does not call ``__exit__`` when ``__enter__`` raises.  Without
+        this wrapper, a failed follower spawn could leave the leader actor and
+        synchronous world settings behind, corrupting the next CARLA run.
+        """
+        try:
+            return self._setup()
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                self._termination = TerminationReason.USER_INTERRUPT
+            else:
+                self._termination = TerminationReason.ERROR
+                self._error = f"{type(exc).__name__}: {exc}"
+            self.teardown()
+            raise
+
+    def _setup(self) -> "SimulationManager":
+        """Internal setup implementation. Safe to call once."""
         if self._setup_complete:
             return self
 

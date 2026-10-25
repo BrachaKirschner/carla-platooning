@@ -41,6 +41,25 @@ def test_unmeasured_criteria_are_not_reported_as_passes():
     assert result["traffic_impact_optional"]["passed"] is None
 
 
+def test_fuel_target_requires_both_presented_variance_measures():
+    passing = evaluate_original_criteria(
+        _summary(),
+        fuel_throttle_variance_improvement_percent=6.0,
+        fuel_speed_variance_improvement_percent=9.0,
+    )
+    failing = evaluate_original_criteria(
+        _summary(),
+        fuel_throttle_variance_improvement_percent=7.0,
+        fuel_speed_variance_improvement_percent=12.0,
+    )
+    partial = evaluate_original_criteria(
+        _summary(), fuel_throttle_variance_improvement_percent=7.0
+    )
+    assert passing["fuel_efficiency_proxy"]["passed"] is True
+    assert failing["fuel_efficiency_proxy"]["passed"] is False
+    assert partial["fuel_efficiency_proxy"]["passed"] is None
+
+
 def test_raw_jerk_is_used_instead_of_a_filtered_surrogate():
     result = evaluate_original_criteria(_summary(peak_abs_jerk_ms3=1.01))
     assert result["smoothness"]["passed"] is False

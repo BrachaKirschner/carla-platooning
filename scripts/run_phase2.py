@@ -82,9 +82,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"\n{BOLD}Phase 2 -- control on measured state{RESET}")
     print(f"{DIM}{'=' * 78}{RESET}\n")
     print(f"experiment  : {config.experiment.name}  ({manager.hash})")
-    print(f"estimator   : {config.estimation.estimator}")
-    print(f"radar       : {config.sensors.radar.range_m} m range, "
-          f"{config.sensors.radar.horizontal_fov_deg} deg FOV")
+    source = config.estimation.perception_source
+    ranging_sensor = getattr(config.sensors, source)
+    print(f"estimator   : {config.estimation.estimator} ({source})")
+    if source == "radar":
+        print(f"radar       : {ranging_sensor.range_m} m range, "
+              f"{ranging_sensor.horizontal_fov_deg} deg FOV")
+    else:
+        print(f"lidar       : {ranging_sensor.range_m} m range, "
+              f"{ranging_sensor.channels} channels, "
+              f"{ranging_sensor.points_per_second} points/s")
     print(f"platoon     : {config.platoon.size} vehicles, "
           f"h={config.spacing.time_headway_s} s")
     print(f"leader      : {config.leader.profile} @ {config.leader.cruise_speed_kmh} km/h\n")
@@ -114,7 +121,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pipeline = PlatoonPipeline(
                     sim.vehicles, config, carla_map=sim.world.get_map(),
                     profile_start_time=sim.clock.sim_time,
-            traffic_manager=sim.traffic_manager,
+                    traffic_manager=sim.traffic_manager,
                     sensor_suites=suites,
                 )
                 settle = pipeline.kpi_start_time

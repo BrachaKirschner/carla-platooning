@@ -384,6 +384,40 @@ def test_failure_mid_run_still_finalises_artefacts():
         assert "simulated controller failure" in metadata["error"]
 
 
+def test_failure_during_setup_restores_world_and_destroys_partial_actors():
+    """A failed ``__enter__`` must not poison the next live CARLA run."""
+    with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
+        original = VehicleFactory.spawn_platoon
+
+        def fail_after_leader_spawn(factory, settle=None):
+            blueprint = factory._world.get_blueprint_library().find(
+                "vehicle.carlamotors.carlacola"
+            )
+            actor = factory._world.spawn_actor(
+                blueprint, fake_carla.Transform(fake_carla.Location(x=10.0))
+            )
+            factory._registry.register(actor, label="partial-leader")
+            raise SpawnError("simulated follower spawn failure")
+
+        VehicleFactory.spawn_platoon = fail_after_leader_spawn
+        manager = SimulationManager(_config(tmp))
+        try:
+            try:
+                manager.setup()
+                raise AssertionError("expected SpawnError")
+            except SpawnError:
+                pass
+        finally:
+            VehicleFactory.spawn_platoon = original
+
+        world = manager._world_manager.world
+        assert world.get_settings().synchronous_mode is False
+        assert len(world.get_actors()) == 0
+        metadata = json.loads((manager.run.run_dir / "metadata.json").read_text())
+        assert metadata["status"] == "error"
+        assert "simulated follower spawn failure" in metadata["error"]
+
+
 def test_identical_configs_produce_identical_runs():
     """Determinism: same seed and config, same trajectory."""
     def trajectory() -> list[float]:
