@@ -47,7 +47,7 @@ On the current baseline the expected totals are:
 
 | Check | Expected |
 |---|---:|
-| automated tests | 387/387 |
+| automated tests | 391/391 |
 | verification claims | 35/35 |
 
 Runtime depends on the machine and is normally several minutes.
@@ -123,6 +123,41 @@ set. Use the saved `config.yaml` when reproducing one archived run.
 
 Start CARLA first. Use a Python client with the same major and minor version as
 the server.
+
+The complete live acceptance campaign is one command:
+
+```bash
+python scripts/run_live_acceptance.py
+```
+
+It checks the client/server connection, runs all unit and component tests, then
+runs every scenario file through its owning phase script. It also runs the fuel
+proxy and all five ablation studies. Each command has its own log and the final
+summary is written to `runs/live_acceptance_<timestamp>/REPORT.md` and
+`report.json`. The suite forces Town04, uses the validated spawn points, enables
+CARLA no-rendering mode, and reloads the map between simulations.
+
+Some retained experiments are labelled `evidence`. A normal exit code 1 from
+one of these becomes `FINDING`, not a pass: this preserves failed baselines and
+invalid experiments such as the Town04 string-stability run without making a
+known research limitation look like an infrastructure failure. Configuration
+errors, crashes and timeouts always fail the campaign. Required acceptance
+cases must pass.
+
+Useful variants are:
+
+```bash
+python scripts/run_live_acceptance.py --list
+python scripts/run_live_acceptance.py --only phase0
+python scripts/run_live_acceptance.py --ablation-repetitions 5
+python scripts/run_live_acceptance.py --start-at p3_fusion
+```
+
+The default ablation repetition count is one so every component and condition
+is exercised once. Five repetitions are needed before treating the ablation
+confidence intervals as report-quality evidence. The full campaign is long on
+a CPU-only laptop; the per-case progress messages and logs distinguish normal
+runtime from a stalled server.
 
 Check the map and infrastructure before running a scenario:
 

@@ -116,9 +116,18 @@ python scripts/run_phase1.py --set spacing.time_headway_s=0.8
 ```bash
 python tests/run_tests.py
 python scripts/verify_all.py
+python scripts/run_live_acceptance.py   # CARLA must already be running
 ```
 
-The current offline baseline is 387 passing tests and 35 reproduced verification
+`run_live_acceptance.py` is the complete live campaign. It runs the component
+suite, every scenario configuration, the fuel proxy and every Phase 6 ablation,
+then writes one Markdown report, one JSON report and a separate log for each
+case under `runs/live_acceptance_<timestamp>/`. Its default one repetition per
+ablation is functional coverage; use `--ablation-repetitions 5` when collecting
+report-quality confidence intervals. Use `--list` to inspect the campaign or
+`--only phase0` to validate a newly started server quickly.
+
+The current offline baseline is 391 passing tests and 35 reproduced verification
 claims. Full commands, expected output, seeds, and live-CARLA notes are in
 [docs/REPRODUCE.md](docs/REPRODUCE.md).
 
