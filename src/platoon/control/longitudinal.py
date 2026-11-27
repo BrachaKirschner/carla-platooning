@@ -63,7 +63,7 @@ class PIDLongitudinalController:
         headway: float = 0.0,
         feedforward_gain: float = 0.0,
     ) -> None:
-        """Args: config: Gains and actuator limits. headway: Spacing-policy time headway, used for the exact error derivative. Zero for a constant-distance policy. feedforward_gain: Predecessor-acceleration feedforward. Zero in Phase 1 -- the term requires V2V, which does not exist yet, so using ground-truth predecessor acceleration here would make the baseline unachievable in practice and flatter the comparison.
+        """Args: config: Gains and actuator limits. headway: Spacing-policy time headway, used for the exact error derivative. Zero for a constant-distance policy. feedforward_gain: Predecessor-acceleration feedforward. Zero in Gap control -- the term requires V2V, which does not exist yet, so using ground-truth predecessor acceleration here would make the baseline unachievable in practice and flatter the comparison.
         """
         self._cfg = config
         self._headway = headway
@@ -114,6 +114,11 @@ class PIDLongitudinalController:
 
         # speed governor
         accel_speed = cfg.speed_kp * (decision.target_speed - ego.speed)
+        if not rel.has_target:
+            # An unassociated target is unknown space, not an empty road. Keep
+            # the current speed (or slow toward the limit), but never accelerate
+            # until ranging has reacquired a vehicle ahead.
+            accel_speed = min(0.0, accel_speed)
 
         # ACC arbitration: whichever demand is more conservative wins.
         speed_governed = accel_speed < accel_gap

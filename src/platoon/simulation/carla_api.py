@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import importlib
+from contextlib import contextmanager
 from types import ModuleType
-from typing import Optional
+from typing import Iterator, Optional
 
 from platoon.core.exceptions import CarlaUnavailableError
 
@@ -17,7 +18,12 @@ __all__ = [
 ]
 
 _carla_module: Optional[ModuleType] = None
-_import_attempted = False
+_import_error: Optional[ImportError] = None
+
+_IMPORT_HELP = (
+    "CARLA's Python client could not be imported. Install the client matching "
+    "the simulator version; see the Setup section in README.md."
+)
 
 
 def get_carla() -> ModuleType:
@@ -27,45 +33,35 @@ def get_carla() -> ModuleType:
         CarlaUnavailableError: if the module is neither injected nor
             importable.
     """
-    global _carla_module, _import_attempted
+    global _carla_module, _import_error
     if _carla_module is not None:
         return _carla_module
-    if not _import_attempted:
-        _import_attempted = True
-        try:
-            _carla_module = importlib.import_module("carla")
-        except ImportError:
-            _carla_module = None
-    if _carla_module is None:
-        raise CarlaUnavailableError(
-            "The 'carla' Python module is not importable.\n"
-            "  * Install the client matching your simulator build, e.g.\n"
-            "        pip install carla==0.9.15\n"
-            "    or add the packaged egg to PYTHONPATH:\n"
-            "        export PYTHONPATH=$PYTHONPATH:"
-            "<CARLA>/PythonAPI/carla/dist/carla-<ver>-py3.x-linux-x86_64.egg\n"
-            "  * To run offline tests without a simulator, inject a stand-in "
-            "via platoon.simulation.carla_api.set_carla_module()."
-        )
+    if _import_error is not None:
+        raise CarlaUnavailableError(_IMPORT_HELP) from _import_error
+    try:
+        _carla_module = importlib.import_module("carla")
+    except ImportError as exc:
+        _import_error = exc
+        raise CarlaUnavailableError(_IMPORT_HELP) from exc
     return _carla_module
 
 
 def set_carla_module(module: Optional[ModuleType]) -> None:
     """Inject a CARLA module (or a stand-in). Pass ``None`` to clear."""
-    global _carla_module, _import_attempted
+    global _carla_module, _import_error
     _carla_module = module
-    _import_attempted = module is not None
+    _import_error = None
 
 
 def reset_carla_module() -> None:
     """Forget any injected module and re-attempt the real import next time."""
-    global _carla_module, _import_attempted
+    global _carla_module, _import_error
     _carla_module = None
-    _import_attempted = False
+    _import_error = None
 
 
 def is_carla_available() -> bool:
-    """Whether a CARLA module can currently be obtained, without raising."""
+    """Whether a CARLA module can currently be obtained."""
     try:
         get_carla()
         return True
@@ -73,26 +69,13 @@ def is_carla_available() -> bool:
         return False
 
 
-class using_carla_module:
-    """Context manager temporarily installing a CARLA module.
-
-    Keeps test isolation intact: the previous module is restored on exit even
-    if the test body raises.
-    """
-
-    def __init__(self, module: ModuleType) -> None:
-        self._module = module
-        self._previous: Optional[ModuleType] = None
-        self._previous_attempted = False
-
-    def __enter__(self) -> ModuleType:
-        global _carla_module, _import_attempted
-        self._previous = _carla_module
-        self._previous_attempted = _import_attempted
-        set_carla_module(self._module)
-        return self._module
-
-    def __exit__(self, *exc_info: object) -> None:
-        global _carla_module, _import_attempted
-        _carla_module = self._previous
-        _import_attempted = self._previous_attempted
+@contextmanager
+def using_carla_module(module: ModuleType) -> Iterator[ModuleType]:
+    """Temporarily install a CARLA module and restore the previous state."""
+    global _carla_module, _import_error
+    previous = _carla_module, _import_error
+    set_carla_module(module)
+    try:
+        yield module
+    finally:
+        _carla_module, _import_error = previous

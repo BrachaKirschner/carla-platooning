@@ -1,0 +1,24 @@
+{
+  "a_max_0": 4.3009,
+  "specific_power": 22.5343,
+  "roll_c0": 1.13677,
+  "drag_c2": 0.0,
+  "brake_authority": 10.1237,
+  "throttle_exponent": 1.36,
+  "brake_exponent": 2.22,
+  "metadata": {
+    "created": "2026-11-22T10:22:39.346034+00:00",
+    "offline": false,
+    "blueprint": "vehicle.carlamotors.carlacola",
+    "map": "Town04",
+    "samples": {
+      "coast": 267,
+      "throttle": 388,
+      "brake": 189,
+      "holdout": 111,
+      "brake_holdout": 49
+    },
+    "validation_rms_ms2": 1.18491,
+    "default_rms_ms2": 1.36194
+  }
+}

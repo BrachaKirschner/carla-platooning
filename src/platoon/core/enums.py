@@ -29,7 +29,7 @@ class PlatoonRole(str, Enum):
 
 @unique
 class BehaviorMode(str, Enum):
-    """Tactical mode emitted by the BehaviorPlanner FSM (Phase 5).
+    """Tactical mode emitted by the BehaviorPlanner FSM (Safety scenarios).
 
     Declared in full now so that the telemetry schema, plotting code and
     scenario pass/fail logic never need to change when the FSM lands.
@@ -86,7 +86,7 @@ class SpacingPolicyType(str, Enum):
     """Longitudinal spacing policy.
 
     ``CONSTANT_DISTANCE`` is retained deliberately: it is the string-unstable
-    baseline that the evaluation in Phase 6 contrasts against
+    baseline that the evaluation in Evaluation contrasts against
     ``CONSTANT_TIME_HEADWAY``. It is a experimental condition, not a default.
     """
 
@@ -99,7 +99,7 @@ class SpacingPolicyType(str, Enum):
 
 @unique
 class CommQuality(str, Enum):
-    """Coarse health classification of the V2V link (Phase 3)."""
+    """Coarse health classification of the V2V link (V2V experiments)."""
 
     NOMINAL = "nominal"
     #: Messages arriving but stale beyond the freshness threshold.

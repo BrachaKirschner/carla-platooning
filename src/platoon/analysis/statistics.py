@@ -17,7 +17,7 @@ __all__ = [
 ]
 
 #: Two-sided 95% Student's t critical values, indexed by degrees of freedom.
-#: Tabulated rather than computed so the module keeps the Phase 0 dependency
+#: Tabulated rather than computed so the module keeps the CARLA setup dependency
 #: rule (numpy and pyyaml only); scipy is optional throughout the project.
 _T95 = {
     1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,

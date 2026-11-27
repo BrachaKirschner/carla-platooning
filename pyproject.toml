@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "platoon"
 version = "0.1.0"
 description = "Cooperative truck platooning control and evaluation in CARLA"
+authors = [{ name = "Bracha Kirschner" }]
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -15,17 +16,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Parquet telemetry for the Phase 6 batch sweeps, plus analysis tooling.
+# Parquet telemetry for batch experiments, plus analysis tooling.
 analysis = ["pandas>=2.0", "pyarrow>=14.0", "scipy>=1.10", "matplotlib>=3.7"]
 dev = ["pytest>=7.0", "mypy>=1.5", "ruff>=0.1"]
-# The CARLA client is intentionally NOT a hard dependency: it is a
-# platform-specific, version-pinned wheel, and the whole codebase is designed
-# to import, test and validate without it.
-carla = ["carla==0.9.15"]
+# The CARLA client is intentionally not an extra: it is a platform-specific
+# wheel that must exactly match the user's simulator build. See README.md.
 
 # No console_scripts: the entry points live in scripts/, which is deliberately
 # outside the installable package (they are experiment drivers, not library
-# API). Run them directly, e.g. `python scripts/run_phase1.py`.
+# API). Run them directly, e.g. `python scripts/run_gap_control.py`.
 
 [tool.setuptools.packages.find]
 where = ["src"]

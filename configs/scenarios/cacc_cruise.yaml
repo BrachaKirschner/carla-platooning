@@ -1,0 +1,18 @@
+# ACC/CACC comparison baseline: CACC at steady cruise, for the ACC-vs-CACC comparison.
+
+includes: [v2v_steady_cruise.yaml]
+
+experiment:
+  name: cacc_cruise
+  description: >-
+    CACC with the feedforward active, otherwise identical to
+    v2v_steady_cruise. Confirms the feedforward costs nothing at steady
+    state before its benefit is measured under excitation.
+  tags: [acc_cacc, cacc]
+
+control:
+  longitudinal:
+    controller: cacc
+    # Preserve a small implementation margin below the 1.0 m/s^3 comfort
+    # limit; steady cruise does not need the faster slew used under excitation.
+    jerk_command_fraction: 0.48

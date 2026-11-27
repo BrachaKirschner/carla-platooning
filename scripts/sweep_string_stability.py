@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 4: string stability of CACC, measured as a function of the feedforward."""
+"""Sweep CACC string stability over feedforward gains."""
 
 from __future__ import annotations
 
@@ -129,7 +129,7 @@ def _run_excitation(
 
         # Comfort metrics come from PlatoonSummary, which already excludes the
         # spawn transient. Collecting them by hand here reintroduced exactly
-        # the defect Phase 1 fixed: the reported peak jerk was 10.51 m/s^3 at
+        # the defect Gap control fixed: the reported peak jerk was 10.51 m/s^3 at
         # t=1.25 s -- the spawn -- identical for every kff, and therefore
         # measuring nothing about the controller. Reusing the windowed summary
         # makes that mistake unavailable rather than merely corrected.
@@ -173,7 +173,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="String-stability sweep")
     parser.add_argument(
         "--config",
-        default=str(_ROOT / "configs" / "scenarios" / "phase4_string_stability.yaml"),
+        default=str(_ROOT / "configs" / "scenarios" / "acc_cacc_string_stability.yaml"),
     )
     parser.add_argument("--kff", type=float, nargs="+",
                         default=[0.0, 0.2, 0.4, 0.58, 0.7])

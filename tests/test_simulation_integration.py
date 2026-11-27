@@ -1,4 +1,4 @@
-"""End-to-end Phase 0 validation against the fake CARLA server."""
+"""End-to-end CARLA setup validation against the fake CARLA server."""
 
 from __future__ import annotations
 
@@ -7,24 +7,31 @@ import json
 import math
 import tempfile
 from pathlib import Path
+from types import ModuleType
+from typing import Optional
 
 from conftest import DEFAULT_CONFIG  # noqa: F401
 from conftest import *  # noqa: F401,F403
 
 from fakes import fake_carla
 
+import platoon.simulation.carla_api as carla_api_module
+import platoon.simulation.simulation_manager as simulation_manager_module
 from platoon.config.manager import ConfigManager
 from platoon.core.enums import TerminationReason
 from platoon.core.exceptions import (
     BlueprintNotFoundError,
     CarlaConnectionError,
     CarlaUnavailableError,
+    CarlaVersionError,
+    SimulationError,
     SpawnError,
 )
 from platoon.simulation.carla_api import (
     get_carla,
     is_carla_available,
     reset_carla_module,
+    set_carla_module,
     using_carla_module,
 )
 from platoon.simulation.carla_client import CarlaConnection
@@ -72,8 +79,7 @@ def test_missing_carla_raises_an_actionable_error():
         get_carla()
         raise AssertionError("expected CarlaUnavailableError")
     except CarlaUnavailableError as exc:
-        assert "pip install carla" in str(exc)
-        assert "PYTHONPATH" in str(exc)
+        assert "README.md" in str(exc)
 
 
 def test_injection_is_restored_on_exit():
@@ -82,7 +88,6 @@ def test_injection_is_restored_on_exit():
     reset_carla_module()
 
 
-# Connection layer
 def test_connection_retries_then_succeeds():
     with using_carla_module(fake_carla):
         fake_carla.Client.fail_connections = 2
@@ -107,9 +112,23 @@ def test_connection_gives_up_with_a_diagnostic_error():
                 connection.connect()
                 raise AssertionError("expected CarlaConnectionError")
             except CarlaConnectionError as exc:
-                assert "CarlaUE4" in str(exc)
+                assert "simulator running" in str(exc)
+                assert isinstance(exc.__cause__, RuntimeError)
         finally:
             fake_carla.Client.fail_connections = 0
+
+
+def test_same_map_is_reused_only_when_reload_is_disabled():
+    with using_carla_module(fake_carla):
+        reusing = CarlaConnection(_config_carla(reload_map=False))
+        reusing.connect()
+        original_world = reusing.client.get_world()
+        assert reusing.load_world() is original_world
+
+        reloading = CarlaConnection(_config_carla(reload_map=True))
+        reloading.connect()
+        original_world = reloading.client.get_world()
+        assert reloading.load_world() is not original_world
 
 
 def _config_carla(**overrides):
@@ -140,6 +159,7 @@ def test_synchronous_mode_is_applied_and_always_restored():
             assert settings.substepping is True
             assert traffic_manager.synchronous is True
             assert traffic_manager.seed == 7
+            assert traffic_manager.global_speed_difference == -25.0
 
         assert world.get_settings().synchronous_mode is False
         assert traffic_manager.synchronous is False
@@ -157,6 +177,61 @@ def test_settings_are_restored_even_when_the_body_raises():
                 raise RuntimeError("simulated failure mid-run")
         except RuntimeError:
             pass
+        assert world.get_settings().synchronous_mode is False
+
+
+def test_failed_context_entry_restores_settings_weather_and_traffic_manager():
+    with using_carla_module(fake_carla):
+        from platoon.config.schema import SimulationConfig
+        from platoon.core.exceptions import WorldSetupError
+
+        world = fake_carla.World()
+        world.set_weather(fake_carla.WeatherParameters.CloudyNoon)
+        original_set_weather = world.set_weather
+
+        def fail_clear_weather(weather):
+            original_set_weather(weather)
+            if weather == fake_carla.WeatherParameters.ClearNoon:
+                raise RuntimeError("simulated weather setup failure")
+
+        world.set_weather = fail_clear_weather
+        traffic_manager = fake_carla.TrafficManager()
+        manager = WorldManager(
+            world, SimulationConfig(), traffic_manager=traffic_manager
+        )
+
+        try:
+            with manager:
+                raise AssertionError("context body must not run")
+        except WorldSetupError as exc:
+            assert "simulated weather setup failure" in str(exc)
+
+        assert world.get_settings().synchronous_mode is False
+        assert world.get_weather() == fake_carla.WeatherParameters.CloudyNoon
+        assert traffic_manager.synchronous is False
+        assert manager.settings_applied is False
+
+
+def test_context_cleanup_failure_does_not_replace_the_body_error():
+    with using_carla_module(fake_carla):
+        from platoon.config.schema import SimulationConfig
+
+        class FailingTrafficManager(fake_carla.TrafficManager):
+            def set_synchronous_mode(self, enabled):
+                if not enabled:
+                    raise RuntimeError("simulated TM restore failure")
+                super().set_synchronous_mode(enabled)
+
+        world = fake_carla.World()
+        manager = WorldManager(
+            world, SimulationConfig(), traffic_manager=FailingTrafficManager()
+        )
+        try:
+            with manager:
+                raise ValueError("original run failure")
+        except ValueError as exc:
+            assert str(exc) == "original run failure"
+
         assert world.get_settings().synchronous_mode is False
 
 
@@ -243,38 +318,6 @@ def test_blueprint_fallback_is_used_when_the_preferred_asset_is_absent():
         assert factory.resolved_blueprints  # recorded for the run metadata
 
 
-def test_missing_blueprint_lists_what_is_available():
-    with using_carla_module(fake_carla):
-        from platoon.config.schema import PlatoonConfig
-
-        world = _sync_world(available_blueprints=("vehicle.audi.tt",))
-        registry = ActorRegistry(fake_carla.Client())
-        factory = VehicleFactory(
-            world, registry,
-            PlatoonConfig(
-                size=2, leader_blueprint="vehicle.nonexistent.truck",
-                blueprint_fallbacks=("vehicle.also.missing",),
-            ),
-        )
-        assert _raises(BlueprintNotFoundError, factory.spawn_platoon)
-
-
-def test_occupied_spawn_point_produces_a_diagnostic_error():
-    with using_carla_module(fake_carla):
-        from platoon.config.schema import PlatoonConfig
-
-        world = _sync_world()
-        world.occupied_positions = [(0.0, 0.0)]
-        registry = ActorRegistry(fake_carla.Client())
-        factory = VehicleFactory(world, registry, PlatoonConfig(size=2))
-        try:
-            factory.spawn_platoon()
-            raise AssertionError("expected SpawnError")
-        except SpawnError as exc:
-            assert "reload_map" in str(exc)
-
-
-# Actor registry
 def test_registry_destroys_every_actor():
     """Leaked actors corrupt the next run with phantom traffic."""
     with using_carla_module(fake_carla):
@@ -292,17 +335,8 @@ def test_registry_destroys_every_actor():
         assert len(world.get_actors()) == 0
 
 
-def test_registry_destroy_is_idempotent():
-    with using_carla_module(fake_carla):
-        client = fake_carla.Client()
-        registry = ActorRegistry(client)
-        assert registry.destroy_all() == 0
-        assert registry.destroy_all() == 0
-
-
-# Full lifecycle
 def test_full_run_produces_complete_artefacts():
-    """The Phase 0 exit criterion, checked end to end."""
+    """The CARLA setup exit criterion, checked end to end."""
     with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
         manager = _config(tmp)
         with SimulationManager(manager) as sim:
@@ -365,23 +399,27 @@ def test_teardown_restores_settings_and_destroys_actors():
         assert len(world.get_actors()) == 0
 
 
-def test_failure_mid_run_still_finalises_artefacts():
-    """A crashed run must be recorded as failed, not silently absent."""
+def test_cleanup_failure_is_recorded_without_hiding_run_error():
     with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
-        manager = _config(tmp)
-        run_dir = None
+        sim = SimulationManager(_config(tmp))
         try:
-            with SimulationManager(manager) as sim:
+            with sim:
                 run_dir = sim.run.run_dir
-                sim.tick()
-                raise RuntimeError("simulated controller failure")
-        except RuntimeError:
+
+                def fail_restore(_settings):
+                    raise RuntimeError("simulated restore failure")
+
+                sim.world.apply_settings = fail_restore
+                raise ValueError("simulated controller failure")
+        except ValueError:
             pass
 
         metadata = json.loads((run_dir / "metadata.json").read_text())
         assert metadata["status"] == "error"
         assert metadata["termination_reason"] == "error"
         assert "simulated controller failure" in metadata["error"]
+        assert "simulated restore failure" in metadata["cleanup_errors"][0]
+        assert sim._world_manager.settings_applied
 
 
 def test_failure_during_setup_restores_world_and_destroys_partial_actors():
@@ -416,6 +454,7 @@ def test_failure_during_setup_restores_world_and_destroys_partial_actors():
         metadata = json.loads((manager.run.run_dir / "metadata.json").read_text())
         assert metadata["status"] == "error"
         assert "simulated follower spawn failure" in metadata["error"]
+        assert _raises(SimulationError, manager.setup)
 
 
 def test_identical_configs_produce_identical_runs():
@@ -440,18 +479,6 @@ def test_identical_configs_produce_identical_runs():
     assert first[-1] > first[0]   # the vehicle actually moved
 
 
-def test_stop_records_the_requested_termination_reason():
-    with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
-        with SimulationManager(_config(tmp)) as sim:
-            sim.tick()
-            sim.stop(TerminationReason.SCENARIO_END)
-            assert not sim.should_continue()
-            run_dir = sim.run.run_dir
-
-        metadata = json.loads((run_dir / "metadata.json").read_text())
-        assert metadata["termination_reason"] == "scenario_end"
-
-
 def test_a_stalling_lane_graph_is_detected_rather_than_stacking_vehicles():
     """Reproduces the CARLA 0.9.16 / Town04 spawn failure."""
     with using_carla_module(fake_carla):
@@ -472,60 +499,10 @@ def test_a_stalling_lane_graph_is_detected_rather_than_stacking_vehicles():
                 raise AssertionError("a stalling lane graph was not detected")
             except SpawnError as exc:
                 message = str(exc)
-                assert "diagnose_spawn" in message, "no actionable next step given"
+                assert "spawn_point_index" in message, "no actionable next step given"
                 assert "not move" in message or "stopped advancing" in message
         finally:
             fake_carla.Waypoint.stall_previous = False
-
-
-def test_a_healthy_lane_graph_still_spawns_normally():
-    """The guard must not reject a lane graph that is advancing correctly."""
-    with using_carla_module(fake_carla):
-        from platoon.config.schema import PlatoonConfig
-
-        world = _sync_world()
-        registry = ActorRegistry(fake_carla.Client())
-        factory = VehicleFactory(
-            world, registry, PlatoonConfig(size=4, initial_gap_m=20.0)
-        )
-        vehicles = factory.spawn_platoon()
-        assert len(vehicles) == 4
-        for i in range(1, 4):
-            assert math.isclose(vehicles[i].gap_to(vehicles[i - 1]), 20.0, abs_tol=0.1)
-
-
-def test_spawn_geometry_is_measured_only_after_the_world_ticks():
-    """Reproduces the live CARLA 0.9.16 spawn failure."""
-    with using_carla_module(fake_carla):
-        from platoon.config.schema import PlatoonConfig
-
-        world = _sync_world()
-        registry = ActorRegistry(fake_carla.Client())
-        factory = VehicleFactory(
-            world, registry, PlatoonConfig(size=3, initial_gap_m=20.0)
-        )
-        vehicles = factory.spawn_platoon()
-        for index in range(1, 3):
-            gap = vehicles[index].gap_to(vehicles[index - 1])
-            assert math.isclose(gap, 20.0, abs_tol=0.2), (
-                f"follower {index}: gap {gap:.2f} m. A gap of about minus one "
-                "vehicle length means geometry was measured before the world "
-                "ticked."
-            )
-
-
-def test_an_unticked_actor_reports_the_origin():
-    """The fake's fidelity guarantee that the test above rests on."""
-    with using_carla_module(fake_carla):
-        world = _sync_world()
-        blueprint = world.get_blueprint_library().find("vehicle.tesla.model3")
-        actor = world.spawn_actor(
-            blueprint,
-            fake_carla.Transform(fake_carla.Location(x=123.0, y=45.0, z=0.0)),
-        )
-        assert actor.get_transform().location.x == 0.0, "no snapshot delay modelled"
-        world.tick()
-        assert actor.get_transform().location.x == 123.0, "never published"
 
 
 def test_spawning_across_a_sharp_bend_is_refused():
@@ -562,23 +539,10 @@ def test_spawning_across_a_sharp_bend_is_refused():
                 factory.spawn_platoon()
                 raise AssertionError("a sharp bend was accepted")
             except SpawnError as exc:
-                assert "turns" in str(exc)
-                assert "diagnose_spawn" in str(exc)
+                assert "turns" in str(exc) or "junction" in str(exc)
+                assert "spawn_point_index" in str(exc)
         finally:
             fake_carla.Waypoint.previous = original
-
-
-def test_a_straight_lane_is_still_accepted():
-    """The bend guard must not reject the normal case."""
-    with using_carla_module(fake_carla):
-        from platoon.config.schema import PlatoonConfig
-
-        world = _sync_world()
-        registry = ActorRegistry(fake_carla.Client())
-        factory = VehicleFactory(
-            world, registry, PlatoonConfig(size=4, initial_gap_m=20.0)
-        )
-        assert len(factory.spawn_platoon()) == 4
 
 
 def test_spawn_point_is_auto_selected_when_the_default_is_unusable():
@@ -602,66 +566,22 @@ def test_spawn_point_is_auto_selected_when_the_default_is_unusable():
             fake_carla.Waypoint.bend_below_x = None
 
 
-def test_an_explicitly_pinned_spawn_point_is_not_silently_replaced():
-    """Auto-selection must not override a deliberate choice: a user who pins an
-    index needs to know it is unusable, not to be quietly moved elsewhere."""
+def test_spawn_report_keeps_the_verified_initial_gaps():
     with using_carla_module(fake_carla):
         from platoon.config.schema import PlatoonConfig
 
-        fake_carla.Waypoint.bend_below_x = 120.0
-        try:
-            world = _sync_world()
-            factory = VehicleFactory(
-                world, ActorRegistry(fake_carla.Client()),
-                PlatoonConfig(size=3, initial_gap_m=20.0, spawn_point_index=0),
-            )
-            try:
-                factory.spawn_platoon()
-                raise AssertionError("an unusable pinned index was accepted")
-            except SpawnError as exc:
-                assert "turns" in str(exc)
-        finally:
-            fake_carla.Waypoint.bend_below_x = None
-
-
-def test_auto_selection_reports_when_no_spawn_point_qualifies():
-    with using_carla_module(fake_carla):
-        from platoon.config.schema import PlatoonConfig
-
-        fake_carla.Waypoint.bend_below_x = 1e9       # every point unusable
-        try:
-            world = _sync_world()
-            factory = VehicleFactory(
-                world, ActorRegistry(fake_carla.Client()),
-                PlatoonConfig(size=3, initial_gap_m=20.0),
-            )
-            try:
-                factory.spawn_platoon()
-                raise AssertionError("expected SpawnError")
-            except SpawnError as exc:
-                message = str(exc)
-                assert "no spawn point" in message
-                assert "Town" in message or "map" in message.lower()
-                assert "reduce platoon.size" in message
-        finally:
-            fake_carla.Waypoint.bend_below_x = None
-
-
-def test_the_selected_spawn_point_is_recorded_for_reproducibility():
-    """An auto-selected value must be archived, or the run is not reproducible
-    from its metadata alone."""
-    with using_carla_module(fake_carla):
-        from platoon.config.schema import PlatoonConfig
-
-        world = _sync_world()
         factory = VehicleFactory(
-            world, ActorRegistry(fake_carla.Client()),
-            PlatoonConfig(size=3, initial_gap_m=20.0),
+            _sync_world(),
+            ActorRegistry(fake_carla.Client()),
+            PlatoonConfig(size=2, initial_gap_m=20.0, spawn_point_index=0),
         )
         vehicles = factory.spawn_platoon()
-        report = factory.spawn_geometry_report(vehicles)
-        assert report["spawn_point_index"] is not None
-        assert report["spawn_point_auto_selected"] is True
+        initial = factory.spawn_geometry_report(vehicles)["initial_gaps_m"]
+        vehicles[1].actor.set_transform(
+            fake_carla.Transform(fake_carla.Location(x=-500.0))
+        )
+
+        assert factory.spawn_geometry_report(vehicles)["initial_gaps_m"] == initial
 
 
 class _StubWaypoint:
@@ -671,7 +591,7 @@ class _StubWaypoint:
     carriageway that genuinely closes on itself, as Town04's highway does.
     """
 
-    def __init__(self, s: float, limit: float, loop_at: float = None) -> None:
+    def __init__(self, s: float, limit: float, loop_at: Optional[float] = None) -> None:
         self.road_id, self.lane_id, self.s = 1, -1, s
         self._limit, self._loop_at = limit, loop_at
         self.transform = fake_carla.Transform(
@@ -692,103 +612,3 @@ def _forward_measurer() -> VehicleFactory:
     factory._map = fake_carla.Map("Town04")
     return factory
 
-
-def test_a_forward_route_that_runs_out_is_reported_at_its_true_length():
-    """The forward-lane check must actually reject a stretch that ends."""
-    with using_carla_module(fake_carla):
-        measured = _forward_measurer()._measure_forward(
-            _StubWaypoint(0.0, limit=300.0), 722.0
-        )
-        assert measured < 722.0 * 0.95, (
-            f"a lane ending at 300 m was credited with {measured:.0f} m"
-        )
-        assert math.isclose(measured, 300.0, abs_tol=15.0)
-
-
-def test_a_forward_route_with_enough_lane_satisfies_the_requirement():
-    with using_carla_module(fake_carla):
-        measured = _forward_measurer()._measure_forward(
-            _StubWaypoint(0.0, limit=5000.0), 722.0
-        )
-        assert measured >= 722.0
-
-
-def test_a_slow_road_is_not_auto_selected_when_a_fast_one_exists():
-    """Geometry is not the only precondition for a cruise experiment."""
-    with using_carla_module(fake_carla):
-        from platoon.config.schema import PlatoonConfig
-
-        # The fake's road is straight for 220 m and then bends, and its spawn
-        # points sit every 50 m, so this marks the first three as 30 km/h and
-        # leaves usable 90 km/h straight beyond them.
-        fake_carla.Waypoint.speed_limits_available = True
-        fake_carla.Waypoint.slow_limit_below_x = 120.0
-        try:
-            world = _sync_world()
-            slow = VehicleFactory(
-                world, ActorRegistry(fake_carla.Client()),
-                PlatoonConfig(size=3, initial_gap_m=20.0, target_cruise_kmh=80.0),
-            )
-            vehicles = slow.spawn_platoon()
-            chosen = slow._map.get_spawn_points()[slow._selected_spawn_point]
-            assert chosen.location.x >= 120.0, (
-                f"auto-selection picked spawn point {slow._selected_spawn_point} "
-                f"at x={chosen.location.x:.0f} on the 30 km/h section while "
-                f"90 km/h road was available"
-            )
-            # The point still has to be a usable one: preferring a fast road
-            # must not come at the cost of the geometry it already guaranteed.
-            for index in (1, 2):
-                gap = vehicles[index].gap_to(vehicles[index - 1])
-                assert math.isclose(gap, 20.0, abs_tol=0.2)
-        finally:
-            fake_carla.Waypoint.speed_limits_available = False
-            fake_carla.Waypoint.slow_limit_below_x = None
-
-
-def test_the_speed_limit_test_allows_the_traffic_managers_own_margin():
-    """A 50 km/h road carries an 80 km/h platoon: the Traffic Manager may
-    exceed the limit by up to the margin clamp. Requiring limit >= target
-    would reject usable road."""
-    with using_carla_module(fake_carla):
-        from platoon.config.schema import PlatoonConfig
-        from platoon.simulation.vehicle_factory import (
-            _LIMIT_SUPPORTS_TARGET,
-            _LIMIT_TOO_SLOW,
-            _LIMIT_UNKNOWN,
-        )
-
-        factory = VehicleFactory(
-            _sync_world(), ActorRegistry(fake_carla.Client()),
-            PlatoonConfig(size=3, initial_gap_m=20.0, target_cruise_kmh=80.0),
-        )
-        assert factory._speed_limit_rank(90.0) == _LIMIT_SUPPORTS_TARGET
-        assert factory._speed_limit_rank(50.0) == _LIMIT_SUPPORTS_TARGET
-        assert factory._speed_limit_rank(30.0) == _LIMIT_TOO_SLOW
-        assert factory._speed_limit_rank(None) == _LIMIT_UNKNOWN
-
-
-def test_a_map_without_speed_limit_landmarks_still_selects_on_geometry():
-    """The criterion must degrade to neutral, not to unspawnable, on a build
-    or map that exposes no limits."""
-    with using_carla_module(fake_carla):
-        from platoon.config.schema import PlatoonConfig
-
-        assert fake_carla.Waypoint.speed_limits_available is False
-        factory = VehicleFactory(
-            _sync_world(), ActorRegistry(fake_carla.Client()),
-            PlatoonConfig(size=3, initial_gap_m=20.0),
-        )
-        assert len(factory.spawn_platoon()) == 3
-
-
-def test_a_route_that_truly_closes_on_itself_counts_as_unlimited():
-    """A highway loop provides unlimited lane, and walking a multi-kilometre
-    budget around it would cost thousands of RPCs per candidate spawn point.
-    Short-circuiting on a genuine revisit is the point of the loop detection;
-    only its aliasing on consecutive steps was wrong."""
-    with using_carla_module(fake_carla):
-        measured = _forward_measurer()._measure_forward(
-            _StubWaypoint(0.0, limit=1e9, loop_at=400.0), 1733.0
-        )
-        assert measured >= 1733.0

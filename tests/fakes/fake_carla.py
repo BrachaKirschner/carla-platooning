@@ -62,11 +62,12 @@ class Transform:
 
 
 class BoundingBox:
-    __slots__ = ("extent", "location")
+    __slots__ = ("extent", "location", "rotation")
 
     def __init__(self, extent: Vector3D) -> None:
         self.extent = extent
         self.location = Location()
+        self.rotation = Rotation()
 
 
 class LaneType:
@@ -436,12 +437,6 @@ class Waypoint:
 class Map:
     def __init__(self, name: str = "Town04") -> None:
         self.name = f"Carla/Maps/{name}"
-        #: Last resolved arc length, disambiguating which lap of the closed
-        #: loop a query lands on. There is one leader per run querying the
-        #: map each tick, so a single hint on the map is sufficient; see
-        #: :func:`road_arc_length`.
-        self._arc_hint: Optional[float] = None
-
     def get_spawn_points(self) -> List[Transform]:
         """Spawn points spaced along the road, all on the reference lane."""
         return [
@@ -463,9 +458,8 @@ class Map:
         # `Waypoint(location.x, 0.0)`, discarding the y coordinate entirely and treating
         # x as arc length.
         if project_to_road:
-            arc = road_arc_length(float(location.x), float(location.y), hint=self._arc_hint)
-            self._arc_hint = arc
-            return Waypoint(0.0, 0.0, 1, -1, s=max(0.0, arc))
+            arc = road_arc_length(float(location.x), float(location.y))
+            return Waypoint(0.0, 0.0, 1, -1, s=arc)
         return Waypoint(location.x, location.y)
 
 
@@ -812,7 +806,7 @@ class FakeRadar(SensorActor):
     dropout_probability = 0.02
 
     #: Seeded per sensor so runs stay bit-reproducible: noise that changes
-    #: between runs would destroy the determinism guarantee Phase 0 enforces.
+    #: between runs would destroy the determinism guarantee CARLA setup enforces.
     def _rng(self):
         if not hasattr(self, "_rng_state"):
             import hashlib

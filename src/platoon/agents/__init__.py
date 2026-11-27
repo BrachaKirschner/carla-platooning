@@ -34,6 +34,6 @@ def __dir__() -> list[str]:
     return sorted(__all__)
 
 
-if TYPE_CHECKING:  # pragma: no cover - static analysers only
+if TYPE_CHECKING:  # pragma: no cover - static analyzers only
     from platoon.agents.platoon import PlatoonPipeline, PlatoonSummary
     from platoon.agents.platoon_agents import FollowerAgent, LeaderAgent

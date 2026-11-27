@@ -1,0 +1,60 @@
+# Radar baseline: the gap controller driven by measured state.
+#
+#   python scripts/run_sensor_experiments.py --offline
+#
+# This phase uses one follower so estimator error is not confounded with the
+# downstream amplification that the later ACC/CACC experiment measures.
+
+includes: [gap_control_steady_cruise.yaml]
+
+experiment:
+  name: radar_steady_cruise
+  description: >-
+    Radar-driven gap regulation. Measures estimator error against ground truth
+    and the cost that measurement noise imposes on the gap-control results.
+  scenario: steady_cruise
+  tags: [sensor_experiments, perception, radar]
+
+platoon:
+  size: 2
+
+estimation:
+  estimator: sensor
+
+control:
+  longitudinal:
+    # Radial sensing and the gap filter add phase lag during recovery.  Extra
+    # derivative damping starts removing acceleration before the downstream
+    # follower crosses its target instead of relying on the jerk limiter to
+    # reverse an already saturated command.
+    kd: 2.0
+    # Rendered repetitions reached 1.02-1.04 m/s^3 despite otherwise nominal
+    # steady tracking. Reserve margin for CARLA drivetrain variation while
+    # keeping the 1.0 m/s^3 measured-jerk criterion unchanged.
+    jerk_command_fraction: 0.50
+
+sensors:
+  radar:
+    enabled: true
+    # Town04 bends enough to move a 21 m-away predecessor outside a 15 degree
+    # cone.  Association still applies the curvature-aware same-lane gate;
+    # this wider optical field prevents a deterministic target dropout.
+    horizontal_fov_deg: 30.0
+    vertical_fov_deg: 5.0
+    range_m: 120.0
+    location: [2.5, 0.0, 1.0]
+    # CARLA's radar has only small geometric scatter in depth.  Using the
+    # former 0.08 m hardware-noise assumption over-corrected the minimum of
+    # each dense return cluster and biased every estimated gap high.
+    range_noise_std: 0.02
+  imu:
+    enabled: true
+  gnss:
+    enabled: true
+
+simulation:
+  # Sensor-only following needs time to recover from the first curved-road
+  # disturbance and demonstrate its final equilibrium.  The last ten seconds
+  # are used for the steady-state criterion; safety and comfort retain the
+  # full post-settling window.
+  max_ticks: 1140

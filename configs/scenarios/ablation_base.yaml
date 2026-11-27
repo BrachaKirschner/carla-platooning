@@ -1,0 +1,39 @@
+# Controller-ablation baseline.
+#
+#   python scripts/run_ablations.py --offline
+#
+# The reference condition every ablation reverts one axis from. A leader step
+# is used rather than steady cruise: at constant speed almost every condition
+# performs identically, so a disturbance is needed for the comparison to have
+# any resolution at all.
+
+includes: [tactical_cruise.yaml]
+
+experiment:
+  name: ablation_base
+  description: >-
+    Reference condition for the controller ablations: fused estimation, CACC with
+    the design feedforward, constant time headway, tactical FSM, and the TTC
+    governor. Each study reverts exactly one of these.
+  scenario: leader_step
+  repetitions: 5
+  tags: [evaluation, ablation]
+
+platoon:
+  size: 4
+
+leader:
+  profile: step
+  cruise_speed_kmh: 80.0
+  event_time_s: 25.0
+  step_speed_kmh: 60.0
+
+spacing:
+  # Set here rather than in the ablation arm so the spacing study reverts
+  # exactly ONE key. 21.0 m is the constant-time-headway gap at the 80 km/h
+  # cruise speed (8.0 + 0.6 * 22.22), which is what makes the two policies
+  # comparable at the operating point instead of differing by a constant.
+  fixed_gap_m: 21.0
+
+simulation:
+  max_ticks: 1400          # 70 s: settle, disturbance, recovery

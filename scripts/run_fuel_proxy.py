@@ -14,6 +14,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT / "src"))
 
 from platoon.agents.platoon import PlatoonPipeline  # noqa: E402
+from platoon.comms.channel import V2VChannelModel  # noqa: E402
 from platoon.analysis.fuel_proxy import evaluate_fuel_proxy  # noqa: E402
 from platoon.analysis.kpi import evaluate_original_criteria  # noqa: E402
 from platoon.config.manager import ConfigManager  # noqa: E402
@@ -49,7 +50,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Matched CARLA fuel-proxy experiment")
     parser.add_argument(
         "--config",
-        default=str(_ROOT / "configs" / "scenarios" / "phase1_sine.yaml"),
+        default=str(_ROOT / "configs" / "scenarios" / "gap_control_sine.yaml"),
         help="dynamic scenario used to excite throttle and speed variation",
     )
     parser.add_argument("--set", dest="overrides", action="append", default=[])
@@ -96,7 +97,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                     for vehicle in sim.vehicles
                 }
-                sim.tick()
+                sim.prime_sensors(suites)
+                channel = V2VChannelModel(
+                    config.v2v, rng=sim.seeds.rng("v2v_channel")
+                )
                 pipeline = PlatoonPipeline(
                     sim.vehicles,
                     config,
@@ -104,6 +108,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     profile_start_time=sim.clock.sim_time,
                     traffic_manager=sim.traffic_manager,
                     sensor_suites=suites,
+                    channel=channel,
                 )
                 start_time = pipeline.kpi_start_time
                 while sim.should_continue():
@@ -126,7 +131,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 payload = proxy.to_dict()
                 payload["original_criterion"] = original["fuel_efficiency_proxy"]
                 sim.run.update_metadata(
-                    phase="fuel_proxy",
+                    experiment_group="fuel_proxy",
                     fuel_proxy=payload,
                     kpi=summary,
                     original_criteria=original,
@@ -163,9 +168,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"  {DIM}{proxy.interpretation}{RESET}")
     print(f"\nartefacts: {run_dir}\n")
 
-    # A completed experiment is useful evidence even when the proposed target
-    # is not met. Return failure only when the comparison cannot be measured.
-    return 1 if proxy.passed_original_target is None else 0
+    # Exit 1 lets the campaign record an unmet proposal target as a finding.
+    return 0 if proxy.passed_original_target else 1
 
 
 if __name__ == "__main__":

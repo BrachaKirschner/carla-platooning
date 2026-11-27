@@ -55,6 +55,8 @@ class LongitudinalModel:
     roll_c0: float = 0.15
     drag_c2: float = 0.0006
     brake_authority: float = 6.0
+    throttle_exponent: float = 1.0
+    brake_exponent: float = 1.0
 
     # forward
     def tractive_max(self, speed: float) -> float:
@@ -89,8 +91,8 @@ class LongitudinalModel:
         """Predicted acceleration for a pedal pair. Used by the calibrator."""
         coast = self.accel_coast(speed)
         if brake > 0.0:
-            return coast - brake * self.brake_authority
-        return coast + throttle * self.tractive_max(speed)
+            return coast - brake ** self.brake_exponent * self.brake_authority
+        return coast + throttle ** self.throttle_exponent * self.tractive_max(speed)
 
     # inverse
     def throttle_for(self, desired_accel: float, speed: float) -> float:
@@ -98,12 +100,16 @@ class LongitudinalModel:
         tractive = self.tractive_max(speed)
         if tractive <= 1e-6:  # pragma: no cover - degenerate calibration
             return 0.0
-        return max(0.0, min(1.0, (desired_accel - self.accel_coast(speed)) / tractive))
+        fraction = max(
+            0.0, min(1.0, (desired_accel - self.accel_coast(speed)) / tractive)
+        )
+        return fraction ** (1.0 / self.throttle_exponent)
 
     def brake_for(self, desired_accel: float, speed: float) -> float:
         """Brake achieving ``desired_accel``, clamped to [0, 1]."""
         coast = self.accel_coast(speed)
-        return max(0.0, min(1.0, (coast - desired_accel) / self.brake_authority))
+        fraction = max(0.0, min(1.0, (coast - desired_accel) / self.brake_authority))
+        return fraction ** (1.0 / self.brake_exponent)
 
     # persistence
     @classmethod
@@ -125,6 +131,8 @@ class LongitudinalModel:
             roll_c0=config.roll_c0,
             drag_c2=config.drag_c2,
             brake_authority=config.brake_authority,
+            throttle_exponent=config.throttle_exponent,
+            brake_exponent=config.brake_exponent,
         )
 
     @classmethod
@@ -152,7 +160,9 @@ class LongitudinalModel:
         return (
             f"LongitudinalModel(a_max_0={self.a_max_0:.2f}, "
             f"P/m={self.specific_power:.1f}, c0={self.roll_c0:.3f}, "
-            f"c2={self.drag_c2:.5f}, brake={self.brake_authority:.1f})"
+            f"c2={self.drag_c2:.5f}, brake={self.brake_authority:.1f}, "
+            f"throttle_exp={self.throttle_exponent:.2f}, "
+            f"brake_exp={self.brake_exponent:.2f})"
         )
 
 
@@ -167,7 +177,7 @@ class MapperDiagnostics:
     inner_correction: float = 0.0
     coast_accel: float = 0.0
     open_accel: float = 0.0
-    mode: str = "coast"          # {"throttle", "brake", "coast"}
+    mode: str = "coast"  # {"throttle", "brake", "coast"}
 
 
 class ControlMapper:
@@ -213,7 +223,7 @@ class ControlMapper:
             return
         if requested < 0.15 or speed < 1.0:
             return
-        if measured < -0.5:                    # braking or an impact
+        if measured < -0.5:  # braking or an impact
             return
         ratio = max(0.05, min(20.0, measured / requested))
         # The gain multiplies the DEMAND, so under-delivery means it must rise.
@@ -232,11 +242,11 @@ class ControlMapper:
             )
 
     def to_command(
-        self,
-        desired_accel: float,
-        steer: float,
-        ego: EgoState,
-        dt: float,
+            self,
+            desired_accel: float,
+            steer: float,
+            ego: EgoState,
+            dt: float,
     ) -> ControlCommand:
         if dt <= 0.0:
             raise ValueError(f"dt must be positive, got {dt}")
@@ -257,14 +267,14 @@ class ControlMapper:
             # Do not integrate an error that a saturated or held vehicle cannot
             # correct. This prevents a throttle surge when the hold ends.
             saturating = (
-                (error > 0.0 and self._last_saturated_high)
-                or (error < 0.0 and self._last_saturated_low)
+                    (error > 0.0 and self._last_saturated_high)
+                    or (error < 0.0 and self._last_saturated_low)
             )
             # Also suspended while the standstill hold is latched: the plant
             # is deliberately being held, so the error is not the loop's to fix.
             stalled = (
-                speed < self._cfg.standstill_speed and error > 0.0
-            ) or self._holding
+                              speed < self._cfg.standstill_speed and error > 0.0
+                      ) or self._holding
             if stalled:
                 # Bleed stored error so it cannot fire when the hold releases.
                 self._integral *= 0.85
@@ -379,14 +389,17 @@ class ControlMapper:
         self._last_saturated_high = throttle >= 0.999
         self._last_saturated_low = brake >= 0.999
 
-        # Detect an actuator model that cannot meet the demand. `throttle_for` inverts a
-        # FITTED model.
-        if self._last_saturated_high and desired_accel > 0.05:
+        # A saturated pedal is only evidence of a bad model when the model says
+        # the requested acceleration is available.  Demands above ``accel_open``
+        # are ordinary physical saturation, especially near the truck's top speed.
+        model_can_meet = desired_accel <= self._model.accel_open(speed) - 0.05
+        materially_short = measured < desired_accel - 0.20
+        if throttle >= 0.95 and model_can_meet and materially_short:
             self._starved += 1
             if self._starved > 100 and not self._starve_warned:
                 self._starve_warned = True
                 _log.warning(
-                    "full throttle has failed to meet the demanded %.2f m/s^2 "
+                    "full throttle has failed to meet the achievable demand %.2f m/s^2 "
                     "for %d consecutive ticks. The actuator model in "
                     "control.mapper does not match this vehicle: it predicts "
                     "more acceleration than the vehicle delivers, so the "
@@ -410,9 +423,9 @@ class ControlMapper:
             return ControlCommand.clamped(throttle=throttle, brake=brake, steer=steer)
 
         over_braking = (
-            desired_accel < -_BRAKE_CHECK_MIN_DEMAND
-            and speed > _BRAKE_CHECK_MIN_SPEED
-            and measured < desired_accel * _BRAKE_OVERSHOOT_RATIO
+                desired_accel < -_BRAKE_CHECK_MIN_DEMAND
+                and speed > _BRAKE_CHECK_MIN_SPEED
+                and measured < desired_accel * _BRAKE_OVERSHOOT_RATIO
         )
         if over_braking:
             self._over_braked += 1

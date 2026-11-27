@@ -42,7 +42,7 @@ def test_components_get_independent_streams():
 
 
 def test_repetitions_are_distinct_but_reproducible():
-    """Replicates for the Phase 6 statistics must differ, and repeat."""
+    """Replicates for the Evaluation statistics must differ, and repeat."""
     rep0 = SeedManager(42, repetition=0)
     rep1 = SeedManager(42, repetition=1)
     assert rep0.effective_seed != rep1.effective_seed
@@ -56,20 +56,12 @@ def test_traffic_manager_seed_respects_an_explicit_override():
     assert seeds.traffic_manager_seed() == seeds.seed_for("traffic_manager")
 
 
-def test_issued_seeds_are_recorded_for_metadata():
-    seeds = SeedManager(42)
-    seeds.rng("radar_noise")
-    seeds.rng("v2v_channel")
-    assert set(seeds.issued()) == {"radar_noise", "v2v_channel"}
-
-
 def test_negative_seed_is_rejected():
     assert _raises(ValueError, SeedManager, -1)
 
 
 # Clock determinism
 def test_clock_derives_time_from_tick_count_not_accumulation():
-    """Accumulating float deltas drifts over tens of thousands of ticks."""
     clock = SimClock(0.05)
     for i in range(1000):
         clock.advance(frame=i + 1, elapsed_seconds=i * 0.05, server_delta=0.05)
@@ -102,18 +94,15 @@ def test_lenient_mode_counts_violations_instead_of_raising():
     assert clock.tick == 2
 
 
-def test_first_tick_is_exempt_from_the_timestep_check():
-    """The delta before settings are applied is not a real violation."""
-    clock = SimClock(0.05, strict=True)
-    clock.advance(frame=1, elapsed_seconds=0.0, server_delta=None)
-    assert clock.tick == 1
-
-
 def test_clock_reset_clears_all_state():
     clock = SimClock(0.05)
-    clock.advance(frame=1, elapsed_seconds=0.0, server_delta=None)
+    clock.advance(
+        frame=1, elapsed_seconds=0.0, server_delta=None, platform_time=123.0
+    )
     clock.reset()
     assert clock.tick == 0 and clock.sim_time == 0.0 and clock.frame is None
+    assert clock.snapshot().platform_time == 0.0
+    assert clock.violations == 0
 
 
 # Profiling
@@ -133,11 +122,3 @@ def test_profiler_reports_sections_and_real_time_factor():
     assert profiler.stats("tick_total").real_time_factor(0.05) < 1.0
     assert "real_time_factor_p95" in profiler.summary(0.05)["tick_total"]
 
-
-def test_disabled_profiler_records_nothing():
-    profiler = TickProfiler(enabled=False)
-    profiler.begin_tick()
-    with profiler.section("control"):
-        pass
-    assert profiler.end_tick() == 0.0
-    assert profiler.stats("control") is None

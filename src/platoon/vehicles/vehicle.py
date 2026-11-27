@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Tuple
 
 from platoon.core.enums import DataSource, PlatoonRole
 from platoon.core.types import ControlCommand, EgoState
@@ -17,7 +17,7 @@ _log = get_logger(__name__)
 
 
 class Vehicle:
-    """A platoon member: CARLA actor plus role, index and sensor ownership."""
+    """A CARLA vehicle actor with its platoon identity."""
 
     def __init__(
         self,
@@ -32,16 +32,30 @@ class Vehicle:
         self._platoon_index = platoon_index
         self._platoon_id = platoon_id
         self._name = name or f"{role}_{platoon_index}"
-        self._sensors: Dict[str, Any] = {}
 
-        # Half-length along the body-x axis, cached: it is constant for the
-        # actor's lifetime and is read on every gap computation.
+        # Bounding-box geometry is fixed for the actor's lifetime.
         try:
-            self._extent_x = float(actor.bounding_box.extent.x)
-            self._extent_y = float(actor.bounding_box.extent.y)
+            bounding_box = actor.bounding_box
+            self._extent_x = float(bounding_box.extent.x)
+            self._extent_y = float(bounding_box.extent.y)
+            box_location = getattr(bounding_box, "location", None)
+            box_rotation = getattr(bounding_box, "rotation", None)
+            self._box_offset_x = float(getattr(box_location, "x", 0.0))
+            self._box_offset_y = float(getattr(box_location, "y", 0.0))
+            self._box_yaw = math.radians(float(getattr(box_rotation, "yaw", 0.0)))
         except AttributeError:  # pragma: no cover - stand-in actors
             self._extent_x = 2.5
             self._extent_y = 1.2
+            self._box_offset_x = 0.0
+            self._box_offset_y = 0.0
+            self._box_yaw = 0.0
+
+        # Projection of the box onto the vehicle's forward axis. This remains
+        # a planar approximation; pitch, roll and height do not affect spacing.
+        self._longitudinal_extent = (
+            abs(self._extent_x * math.cos(self._box_yaw))
+            + abs(self._extent_y * math.sin(self._box_yaw))
+        )
 
         self._last_command = ControlCommand.neutral()
 
@@ -77,16 +91,26 @@ class Vehicle:
 
     @property
     def extent_x(self) -> float:
-        """Bounding-box half-length, metres. Full length is ``2 * extent_x``."""
+        """Half-length along the bounding box's local x-axis, metres."""
         return self._extent_x
 
     @property
     def length(self) -> float:
-        return 2.0 * self._extent_x
+        return 2.0 * self._longitudinal_extent
 
     @property
     def width(self) -> float:
         return 2.0 * self._extent_y
+
+    @property
+    def front_overhang(self) -> float:
+        """Distance from the actor origin to the front of its planar box."""
+        return self._box_offset_x + self._longitudinal_extent
+
+    @property
+    def rear_overhang(self) -> float:
+        """Distance from the actor origin to the rear of its planar box."""
+        return self._longitudinal_extent - self._box_offset_x
 
     @property
     def type_id(self) -> str:
@@ -97,21 +121,11 @@ class Vehicle:
 
     @property
     def is_alive(self) -> bool:
-        try:
-            return bool(self._actor.is_alive)
-        except AttributeError:  # pragma: no cover
-            return True
+        return bool(getattr(self._actor, "is_alive", False))
 
     # state
     def get_ground_truth(self, sim_time: float) -> EgoState:
-        """Exact kinematic state from the simulator.
-
-        Ground truth is used for two things only: bootstrapping Phase 1 before
-        sensors exist, and serving as the reference against which estimator
-        error is measured from Phase 2 onward. It must never reach a controller
-        once sensing is in place, or the reported results would describe a
-        system that cannot exist.
-        """
+        """Return the simulator-reported kinematic state at ``sim_time``."""
         transform = self._actor.get_transform()
         velocity = self._actor.get_velocity()
         acceleration = self._actor.get_acceleration()
@@ -141,21 +155,37 @@ class Vehicle:
             source=int(DataSource.GROUND_TRUTH),
         )
 
-    def gap_to(self, leader: "Vehicle") -> float:
-        """Ground-truth bumper-to-bumper gap to a vehicle ahead.
+    def _bounding_box_pose(self, transform: Any) -> Tuple[Tuple[float, float], float]:
+        """Return the planar box centre and vehicle heading in world coordinates."""
+        actor_heading = math.radians(float(transform.rotation.yaw))
+        cos_h, sin_h = math.cos(actor_heading), math.sin(actor_heading)
+        centre = (
+            float(transform.location.x)
+            + self._box_offset_x * cos_h
+            - self._box_offset_y * sin_h,
+            float(transform.location.y)
+            + self._box_offset_x * sin_h
+            + self._box_offset_y * cos_h,
+        )
+        return centre, actor_heading
 
-        Used to score the estimator, and as the Phase 1 measurement before
-        sensors exist. Negative values indicate overlap and are preserved.
+    def gap_to(self, leader: "Vehicle") -> float:
+        """Return the bumper-to-bumper gap to an assigned vehicle ahead.
+
+        Spawn checks and the ground-truth estimator use this measurement.
+        Negative values indicate overlap and are preserved.
         """
         self_tf = self._actor.get_transform()
         lead_tf = leader.actor.get_transform()
+        self_position, self_heading = self._bounding_box_pose(self_tf)
+        leader_position, leader_heading = leader._bounding_box_pose(lead_tf)
         return bumper_to_bumper_gap(
-            follower_position=(float(self_tf.location.x), float(self_tf.location.y)),
-            follower_heading=math.radians(self_tf.rotation.yaw),
-            follower_extent_x=self._extent_x,
-            leader_position=(float(lead_tf.location.x), float(lead_tf.location.y)),
-            leader_extent_x=leader.extent_x,
-            leader_heading=math.radians(lead_tf.rotation.yaw),
+            follower_position=self_position,
+            follower_heading=self_heading,
+            follower_extent_x=self._longitudinal_extent,
+            leader_position=leader_position,
+            leader_extent_x=leader._longitudinal_extent,
+            leader_heading=leader_heading,
         )
 
     @property
@@ -166,13 +196,7 @@ class Vehicle:
 
     # actuation
     def apply_control(self, command: ControlCommand) -> None:
-        """Send a command to the actor, resolving throttle/brake conflicts.
-
-        Arbitration lives here, at the single actuation boundary: if both
-        pedals are commanded, brake wins and throttle is zeroed. Letting both
-        through produces a vehicle that fights itself and a jerk trace that is
-        impossible to interpret.
-        """
+        """Apply a command, giving the brake priority over the throttle."""
         carla = get_carla()
         throttle, brake = command.throttle, command.brake
         if brake > 0.0 and throttle > 0.0:
@@ -206,12 +230,10 @@ class Vehicle:
         return self._last_command
 
     def set_target_velocity(self, speed_ms: float) -> None:
-        """Inject an initial velocity along the vehicle's heading.
-
-        Lets a scenario begin at cruise instead of spending 30 s accelerating
-        from rest, which keeps runs short and removes an irrelevant transient
-        from the KPI window.
-        """
+        """Set an initial planar velocity along the vehicle's current yaw."""
+        speed_ms = float(speed_ms)
+        if not math.isfinite(speed_ms) or speed_ms < 0.0:
+            raise ValueError(f"speed_ms must be finite and non-negative, got {speed_ms!r}")
         carla = get_carla()
         transform = self._actor.get_transform()
         heading = math.radians(transform.rotation.yaw)
@@ -238,7 +260,7 @@ class Vehicle:
         self._actor.apply_physics_control(physics)
 
     def physics_summary(self) -> Dict[str, Any]:
-        """Key physics parameters, archived to evidence the matching claim.
+        """Return selected physics parameters for run metadata.
 
         Attributes are read defensively: the ``VehiclePhysicsControl`` field
         set differs across CARLA versions, and a missing attribute must not
@@ -252,29 +274,31 @@ class Vehicle:
         for attr in ("mass", "max_rpm", "moi", "drag_coefficient",
                      "damping_rate_full_throttle", "final_ratio"):
             value = getattr(physics, attr, None)
-            if value is not None:
-                summary[attr] = float(value)
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(number):
+                summary[attr] = number
         wheels = getattr(physics, "wheels", None)
         if wheels:
             summary["wheel_count"] = len(wheels)
-            summary["max_brake_torque"] = [
-                float(getattr(w, "max_brake_torque", 0.0)) for w in wheels
-            ]
-            summary["tire_friction"] = [
-                float(getattr(w, "tire_friction", 0.0)) for w in wheels
-            ]
+            for source_name, summary_name in (
+                ("max_brake_torque", "max_brake_torque"),
+                ("tire_friction", "tire_friction"),
+            ):
+                values = []
+                for wheel in wheels:
+                    try:
+                        value = float(getattr(wheel, source_name))
+                    except (AttributeError, TypeError, ValueError):
+                        break
+                    if not math.isfinite(value):
+                        break
+                    values.append(value)
+                if len(values) == len(wheels):
+                    summary[summary_name] = values
         return summary
-
-    # sensors
-    def attach_sensor(self, name: str, sensor: Any) -> None:
-        self._sensors[name] = sensor
-
-    def get_sensor(self, name: str) -> Optional[Any]:
-        return self._sensors.get(name)
-
-    @property
-    def sensors(self) -> Dict[str, Any]:
-        return dict(self._sensors)
 
     def __repr__(self) -> str:  # pragma: no cover - diagnostic
         return (

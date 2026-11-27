@@ -42,7 +42,7 @@ class Tickable(Protocol):
 class Resettable(Protocol):
     """Anything with internal state that must be cleared between runs.
 
-    Repetitions across seeds (Phase 6) reuse objects; without an explicit
+    Repetitions across seeds (Evaluation) reuse objects; without an explicit
     reset contract, integrator windup or filter covariance leaks from one
     repetition into the next and quietly biases the statistics.
     """
@@ -50,7 +50,7 @@ class Resettable(Protocol):
     def reset(self) -> None: ...
 
 
-# Sensing (Phase 2)
+# Sensing (Sensor experiments)
 @runtime_checkable
 class Sensor(Protocol):
     """A CARLA sensor wrapper exposing its latest timestamped measurement."""
@@ -65,7 +65,7 @@ class Sensor(Protocol):
     def destroy(self) -> None: ...
 
 
-# Communication (Phase 3)
+# Communication (V2V experiments)
 @runtime_checkable
 class V2VChannel(Protocol):
     """Simulated V2V medium: latency, jitter and loss.
@@ -84,7 +84,7 @@ class V2VChannel(Protocol):
     def status(self, receiver_id: int, now: float) -> CommStatus: ...
 
 
-# Estimation (Phase 3)
+# Estimation (V2V experiments)
 @runtime_checkable
 class StateEstimator(Protocol):
     """Fuses asynchronous sensor and V2V data into one time-aligned state."""
@@ -104,13 +104,13 @@ class StateEstimator(Protocol):
         ...
 
 
-# Decision (Phase 5)
+# Decision (Safety scenarios)
 @runtime_checkable
 class SpacingPolicy(Protocol):
     """Maps ego speed to the desired bumper-to-bumper gap.
 
     Isolated from the controller because the *policy* determines string
-    stability while the *controller* determines tracking performance. Phase 6
+    stability while the *controller* determines tracking performance. Evaluation
     ablates them independently.
     """
 
@@ -154,7 +154,7 @@ class SafetyMonitor(Protocol):
         ...
 
 
-# Control (Phase 4)
+# Control (ACC/CACC comparison)
 @runtime_checkable
 class LongitudinalController(Protocol):
     """Gap regulation. Returns a *desired acceleration*, not a throttle value.
@@ -176,7 +176,7 @@ class LongitudinalController(Protocol):
 
 @runtime_checkable
 class PathProvider(Protocol):
-    """Supplies the path the lateral controller tracks (Phase 4)."""
+    """Supplies the path the lateral controller tracks (ACC/CACC comparison)."""
 
     def lookahead_point(
         self, ego: EgoState, lookahead_distance: float

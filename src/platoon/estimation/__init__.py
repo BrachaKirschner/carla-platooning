@@ -1,7 +1,8 @@
 """State estimation.
 
-Phase 1 supplies ground truth behind the estimator interface; Phases 2-3 add
-sensing and fusion without changing any consumer."""
+The gap-control experiments supply ground truth behind the estimator interface.
+The sensor and V2V experiments add sensing and fusion without changing any
+consumer."""
 
 from __future__ import annotations
 

@@ -73,9 +73,8 @@ def setup_logging(
 ) -> logging.Logger:
     """Configure the project logger. Safe to call repeatedly.
 
-    The file handler always records at full verbosity regardless of the
-    console level: when a run fails at 3 a.m. during a batch sweep, the DEBUG
-    trace must already be on disk. There is no second chance to reproduce it.
+    The file handler always records at full verbosity so the DEBUG trace is
+    available for diagnosing failed batch runs.
     """
     logger = logging.getLogger(_LOGGER_ROOT)
     logger.setLevel(logging.DEBUG)

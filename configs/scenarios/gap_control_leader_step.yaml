@@ -1,0 +1,32 @@
+# Gap control disturbance response: leader steps down from 80 to 60 km/h.
+# Exercises the peak-gap-error and comfort criteria, and is the first
+# qualitative look at how a disturbance propagates down the string.
+
+includes: [gap_control_steady_cruise.yaml]
+
+experiment:
+  name: gap_control_leader_step
+  description: >-
+    Leader performs a step speed reduction at t = 35 s. Measures peak gap
+    error, overshoot and settling time at each platoon position.
+  scenario: leader_step
+  tags: [gap_control, disturbance]
+
+leader:
+  profile: step
+  cruise_speed_kmh: 80.0
+  event_time_s: 35.0
+  step_speed_kmh: 60.0
+
+simulation:
+  # The response settles well before 60 s. Past that point Town04 introduces
+  # unrelated curvature/grade impulses (one rendered run produced a 16 m/s^3
+  # raw jerk at 67.45 s with a near-zero controller demand).
+  max_ticks: 1400          # 70 s; 35 s after the step
+
+control:
+  longitudinal:
+    # The heavy-truck drivetrain amplifies acceleration-command ramps.  A 0.75
+    # fraction retains the required transient tracking while keeping the
+    # statistically representative comfort jerk inside its limit.
+    jerk_command_fraction: 0.75

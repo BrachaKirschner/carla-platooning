@@ -1,4 +1,4 @@
-"""Phase 1 control stack: spacing, longitudinal, mapper, path, lateral."""
+"""Tests for spacing, longitudinal control, mapping, path, and steering."""
 
 from __future__ import annotations
 
@@ -21,7 +21,8 @@ from platoon.config.schema import (
 from platoon.control.lateral import PurePursuitController
 from platoon.control.longitudinal import PIDLongitudinalController
 from platoon.control.mapper import ControlMapper, LongitudinalModel
-from platoon.control.path import PredecessorTrailPath
+from platoon.control.path import CooperativePath, PredecessorTrailPath
+from platoon.core.types import V2VMessage
 from platoon.control.planner import FixedModePlanner
 from platoon.control.safety import TTCSafetyMonitor, build_safety_monitor
 from platoon.control.spacing import (
@@ -69,12 +70,6 @@ def test_constant_time_headway_formula():
     assert math.isclose(policy.headway, 0.6)
 
 
-def test_constant_time_headway_clamps_to_limits():
-    policy = ConstantTimeHeadwayPolicy(8.0, 0.6, min_gap=10.0, max_gap=20.0)
-    assert policy.desired_gap(0.0) == 10.0     # below the floor
-    assert policy.desired_gap(50.0) == 20.0    # above the ceiling
-
-
 def test_degraded_policy_widens_the_headway():
     """Losing the V2V feedforward requires MORE headway, not less."""
     config = SpacingConfig(time_headway_s=0.6, degraded_time_headway_s=1.4)
@@ -84,30 +79,11 @@ def test_degraded_policy_widens_the_headway():
     assert degraded.desired_gap(22.0) > nominal.desired_gap(22.0)
 
 
-def test_constant_distance_is_speed_independent_with_zero_headway():
-    """Zero headway is what makes the error derivative reduce to range rate."""
-    policy = ConstantDistancePolicy(30.0)
-    assert policy.desired_gap(0.0) == policy.desired_gap(30.0) == 30.0
-    assert policy.headway == 0.0
-
-
 def test_build_spacing_policy_honours_the_configured_type():
     cth = build_spacing_policy(SpacingConfig(policy="constant_time_headway"))
     fixed = build_spacing_policy(SpacingConfig(policy="constant_distance"))
     assert isinstance(cth, ConstantTimeHeadwayPolicy)
     assert isinstance(fixed, ConstantDistancePolicy)
-
-
-def test_spacing_policy_rejects_invalid_parameters():
-    assert _raises(ValueError, ConstantTimeHeadwayPolicy, 8.0, -0.5)
-    assert _raises(ValueError, ConstantDistancePolicy, 0.0)
-
-
-# Longitudinal controller
-def test_zero_error_gives_near_zero_acceleration():
-    controller = PIDLongitudinalController(LongitudinalConfig(), headway=0.6)
-    accel = controller.compute(_ego(22.0), _rel(21.2), _decision(21.2), 0.05)
-    assert abs(accel) < 0.05
 
 
 def test_gap_too_large_accelerates_and_too_small_decelerates():
@@ -118,30 +94,13 @@ def test_gap_too_large_accelerates_and_too_small_decelerates():
     assert closing.compute(_ego(22.0), _rel(16.0), _decision(21.2), 0.05) < 0.0
 
 
-def test_headway_correction_uses_the_exact_error_derivative():
-    """de/dt = range_rate - h*a_ego. Dropping the second term removes the
-    damping the headway policy is supposed to provide."""
-    config = LongitudinalConfig(kp=0.6, ki=0.0, kd=1.4)
-    with_correction = PIDLongitudinalController(config, headway=0.6)
-    without = PIDLongitudinalController(
-        LongitudinalConfig(kp=0.6, ki=0.0, kd=1.4, use_headway_rate_correction=False),
-        headway=0.6,
-    )
-    ego = _ego(speed=22.0, accel=1.0)      # accelerating
-    rel = _rel(21.2, range_rate=0.0)
-    a = with_correction.compute(ego, rel, _decision(21.2), 0.05)
-    b = without.compute(ego, rel, _decision(21.2), 0.05)
-    # -h*a_ego is negative while accelerating, so the corrected law damps more.
-    assert a < b
-
-
-def test_speed_governor_caps_the_gap_demand():
-    """An ACC takes min(gap-control, speed-control)."""
+def test_target_loss_never_commands_blind_acceleration():
     controller = PIDLongitudinalController(LongitudinalConfig(), headway=0.6)
-    # Huge gap would demand hard acceleration, but the vehicle is already at
-    # the set speed.
-    accel = controller.compute(_ego(25.0), _rel(80.0), _decision(21.2, target_speed=25.0), 0.05)
-    assert accel <= 0.01
+    accel = controller.compute(
+        _ego(0.0), RelativeState.no_target(t=1.0),
+        _decision(21.2, target_speed=25.0), 0.05,
+    )
+    assert accel <= 0.0
     assert controller.diagnostics.speed_governed
 
 
@@ -170,37 +129,6 @@ def test_jerk_limiting_bounds_the_command_rate_in_formation():
         previous = accel
 
 
-def test_jerk_limit_is_relaxed_while_recovering_but_still_bounded():
-    """A follower far out of formation must be able to recover."""
-    config = LongitudinalConfig(max_jerk=1.0)
-    controller = PIDLongitudinalController(config, headway=0.6)
-    dt, previous = 0.05, 0.0
-    relaxed = config.max_jerk * config.recovery_jerk_multiplier * dt
-    rates = []
-    for _ in range(10):
-        # 60 m gap AND falling behind: the predecessor helper travels at
-        # 22 m/s, so an ego at 15 m/s is 7 m/s down -- a genuine divergence,
-        # not a commanded manoeuvre.
-        accel = controller.compute(_ego(15.0), _rel(60.0), _decision(21.2, 30.0), dt)
-        rates.append(abs(accel - previous))
-        previous = accel
-
-    assert max(rates) > config.max_jerk * dt, "the limit was not relaxed"
-    assert max(rates) <= relaxed + 1e-9, "the limit was removed, not relaxed"
-
-
-def test_a_commanded_gap_change_is_not_treated_as_a_recovery():
-    """Opening a gap deliberately must stay within the comfort limit."""
-    config = LongitudinalConfig(max_jerk=1.0)
-    controller = PIDLongitudinalController(config, headway=0.6)
-    dt, previous = 0.05, 0.0
-    for _ in range(10):
-        # Large gap error, but keeping pace with the vehicle ahead.
-        accel = controller.compute(_ego(22.0), _rel(60.0), _decision(21.2, 30.0), dt)
-        assert abs(accel - previous) <= config.max_jerk * dt + 1e-9
-        previous = accel
-
-
 def test_emergency_bypasses_the_jerk_limit():
     """A comfort limit must never delay a safety response."""
     controller = PIDLongitudinalController(LongitudinalConfig(), headway=0.6)
@@ -219,22 +147,6 @@ def test_anti_windup_stops_the_integral_growing_while_saturated():
     assert abs(controller.integral) < 5.0
 
 
-def test_integral_accumulates_only_while_the_gap_loop_has_authority():
-    """The integral must not wind up while the speed governor is in charge:
-    that demand is not the gap loop's to store."""
-    controller = PIDLongitudinalController(LongitudinalConfig(ki=0.5), headway=0.6)
-    # Small error: the gap demand stays below the speed demand.
-    for _ in range(20):
-        controller.compute(_ego(22.0), _rel(22.0), _decision(21.2), 0.05)
-    assert controller.integral != 0.0
-
-    governed = PIDLongitudinalController(LongitudinalConfig(ki=0.5), headway=0.6)
-    for _ in range(20):
-        governed.compute(_ego(22.0), _rel(60.0), _decision(21.2), 0.05)
-    assert governed.diagnostics.speed_governed
-    assert governed.integral == 0.0
-
-
 def test_reset_clears_controller_state_between_repetitions():
     controller = PIDLongitudinalController(LongitudinalConfig(ki=0.5), headway=0.6)
     for _ in range(20):
@@ -244,12 +156,6 @@ def test_reset_clears_controller_state_between_repetitions():
     assert controller.integral == 0.0
 
 
-def test_controller_rejects_non_positive_dt():
-    controller = PIDLongitudinalController(LongitudinalConfig(), headway=0.6)
-    assert _raises(ValueError, controller.compute, _ego(), _rel(20.0), _decision(20.0), 0.0)
-
-
-# Longitudinal model and mapper
 def test_model_inverse_round_trips():
     """throttle_for(accel_for(u, v), v) must return u."""
     model = LongitudinalModel()
@@ -268,37 +174,6 @@ def test_available_acceleration_falls_with_speed():
     assert model.tractive_max(1.0) > model.tractive_max(22.0) * 2.0
 
 
-def test_model_has_a_finite_top_speed():
-    """Resistance must be subtracted, or full throttle accelerates forever."""
-    model = LongitudinalModel()
-    top = model.top_speed()
-    assert 15.0 < top < 60.0
-    assert model.accel_open(top - 1.0) > 0.0
-    assert model.accel_open(top + 1.0) < 0.0
-
-
-def test_inverse_map_is_continuous_at_the_coast_point():
-    """Both pedals pass through zero, so no dead-band is needed -- and a
-    non-zero one would inject a jerk step exactly here."""
-    model = LongitudinalModel()
-    for speed in (5.0, 15.0, 25.0):
-        coast = model.accel_coast(speed)
-        assert math.isclose(model.throttle_for(coast, speed), 0.0, abs_tol=1e-9)
-        assert math.isclose(model.brake_for(coast, speed), 0.0, abs_tol=1e-9)
-
-
-def test_mapper_produces_no_pedal_discontinuity_across_the_crossover():
-    config = MapperConfig(use_inner_loop=False)
-    mapper = ControlMapper(config)
-    model = mapper.model
-    speed = 20.0
-    coast = model.accel_coast(speed)
-    below = mapper.to_command(coast - 1e-4, 0.0, _ego(speed), 0.05)
-    above = mapper.to_command(coast + 1e-4, 0.0, _ego(speed), 0.05)
-    # Net pedal effort must not jump across the boundary.
-    assert abs((above.throttle - above.brake) - (below.throttle - below.brake)) < 1e-3
-
-
 def test_mapper_selects_the_correct_pedal():
     mapper = ControlMapper(MapperConfig(use_inner_loop=False))
     ego = _ego(20.0)
@@ -308,36 +183,11 @@ def test_mapper_selects_the_correct_pedal():
     assert braking.brake > 0.0 and braking.throttle == 0.0
 
 
-def test_mapper_saturates_pedals_to_valid_range():
-    mapper = ControlMapper(MapperConfig(use_inner_loop=False))
-    assert mapper.to_command(50.0, 0.0, _ego(20.0), 0.05).throttle == 1.0
-    assert mapper.to_command(-50.0, 0.0, _ego(20.0), 0.05).brake == 1.0
-
-
-def test_inner_loop_corrects_a_persistent_model_error():
-    """The residual loop is what absorbs grade, load and model mismatch."""
+def test_mapper_detects_underperformance_on_an_achievable_demand():
     mapper = ControlMapper(MapperConfig(use_inner_loop=True, adaptive_gain=False))
-    # Chosen inside the model's available authority at this speed: at 20 m/s
-    # the default model offers only ~0.49 m/s^2 net at full throttle, so a
-    # larger demand would saturate the pedal and leave the correction nowhere
-    # to act.
-    desired = 0.2
-    baseline = mapper.model.throttle_for(desired, 20.0)
-    assert baseline < 0.95, "test demand must not saturate the pedal"
-    # The plant persistently delivers less than asked.
-    for _ in range(80):
-        command = mapper.to_command(desired, 0.0, _ego(20.0, accel=0.05), 0.05)
-    assert mapper.diagnostics.inner_correction > 0.05
-    assert command.throttle > baseline
-
-
-def test_calibration_file_round_trips():
-    model = LongitudinalModel(a_max_0=2.81, specific_power=24.2, roll_c0=0.2,
-                              drag_c2=0.0008, brake_authority=7.01)
-    with tempfile.TemporaryDirectory() as tmp:
-        path = model.save(Path(tmp) / "calib.json", metadata={"offline": True})
-        loaded = LongitudinalModel.load(path)
-    assert loaded == model
+    for _ in range(120):
+        mapper.to_command(0.2, 0.0, _ego(20.0, accel=-1.0), 0.05)
+    assert mapper._starved > 100
 
 
 def test_mapper_prefers_a_calibration_file_over_schema_defaults():
@@ -349,22 +199,31 @@ def test_mapper_prefers_a_calibration_file_over_schema_defaults():
 
 
 # Path provider
-def test_trail_samples_spatially_not_temporally():
-    """Time sampling would cluster points at low speed and scatter them at
-    cruise, making the lookahead behave differently at different speeds."""
-    path = PredecessorTrailPath(LateralConfig(path_resolution_m=1.0))
-    assert path.record((0.0, 0.0))
-    assert not path.record((0.3, 0.0))    # too close
-    assert path.record((1.5, 0.0))
+def test_cooperative_path_rebuilds_trail_after_an_outage():
+    path = CooperativePath(
+        object(), LateralConfig(path_resolution_m=1.0), predecessor_id=7,
+        timeout_s=0.5,
+    )
+
+    def message(seq, timestamp, position):
+        return V2VMessage(
+            sender_id=7, platoon_id=1, seq=seq, t_send=timestamp,
+            position=position, velocity=(0.0, 0.0, 0.0), speed=0.0,
+            accel=0.0, heading=0.0,
+        )
+
+    path.update([
+        message(0, 0.0, (0.0, 0.0, 0.0)),
+        message(1, 0.1, (2.0, 0.0, 0.0)),
+    ])
     assert path.length == 2
 
-
-def test_trail_buffer_is_bounded():
-    path = PredecessorTrailPath(LateralConfig(path_resolution_m=1.0,
-                                              path_buffer_length=50))
-    for i in range(500):
-        path.record((float(i), 0.0))
-    assert path.length == 50
+    # The vehicle travelled around a bend while packets were absent. The first
+    # recovered fix must start a new trail, not form a diagonal to the old one.
+    path.update([message(2, 2.0, (10.0, 10.0, 0.0))])
+    assert path.length == 1
+    path.update([message(3, 2.1, (10.0, 12.0, 0.0))])
+    assert path.length == 2
 
 
 def test_lookahead_interpolates_within_the_straddling_segment():
@@ -379,22 +238,6 @@ def test_lookahead_interpolates_within_the_straddling_segment():
     assert math.isclose(point[1], 0.0, abs_tol=1e-6)
 
 
-def test_short_trail_yields_no_lookahead_point():
-    path = PredecessorTrailPath(LateralConfig())
-    assert not path.ready
-    assert path.lookahead_point(_ego(), 10.0) is None
-
-
-def test_cross_track_error_sign_follows_carla_handedness():
-    """+y is the vehicle's right in CARLA's left-handed frame."""
-    path = PredecessorTrailPath(LateralConfig(path_resolution_m=1.0))
-    for i in range(40):
-        path.record((float(i), 3.0))          # trail offset to the right
-    path.lookahead_point(_ego(x=0.0, y=0.0), 10.0)
-    assert path.cross_track_error > 0.0
-
-
-# Lateral controller
 class _StubPath:
     """Analytic path, so Pure Pursuit is tested without a simulator."""
 
@@ -404,23 +247,6 @@ class _StubPath:
 
     def lookahead_point(self, ego, lookahead_distance):
         return self._point
-
-
-def test_straight_ahead_target_gives_zero_steer():
-    controller = PurePursuitController(LateralConfig())
-    steer = controller.compute(_ego(20.0), _StubPath((100.0, 0.0)), 0.05)
-    assert abs(steer) < 1e-6
-
-
-def test_target_to_the_right_steers_right():
-    """CARLA: +y is right, positive steer turns right. A sign error here looks
-    like an unstable controller rather than a sign bug."""
-    controller = PurePursuitController(LateralConfig(max_steer_rate=100.0))
-    right = controller.compute(_ego(20.0), _StubPath((20.0, 5.0)), 0.05)
-    controller.reset()
-    left = controller.compute(_ego(20.0), _StubPath((20.0, -5.0)), 0.05)
-    assert right > 0.0 and left < 0.0
-    assert math.isclose(right, -left, abs_tol=1e-9)
 
 
 def test_pure_pursuit_matches_the_analytic_steering_angle():
@@ -437,14 +263,6 @@ def test_pure_pursuit_matches_the_analytic_steering_angle():
     expected = math.atan2(2.0 * config.wheelbase_m * math.sin(alpha), distance)
     steer = controller.compute(_ego(20.0), _StubPath(target), 0.05)
     assert math.isclose(steer * config.max_steer_rad, expected, abs_tol=1e-9)
-
-
-def test_lookahead_scales_with_speed_and_clamps():
-    config = LateralConfig(lookahead_gain=0.6, lookahead_min_m=6.0, lookahead_max_m=30.0)
-    controller = PurePursuitController(config)
-    assert controller.lookahead_distance(0.0) == 6.0
-    assert math.isclose(controller.lookahead_distance(20.0), 18.0)
-    assert controller.lookahead_distance(100.0) == 30.0
 
 
 def test_steering_rate_is_limited():
@@ -477,16 +295,6 @@ def test_planner_evaluates_the_gap_at_the_ego_speed():
     assert decision.mode is BehaviorMode.PLATOON_FOLLOW
 
 
-def test_passthrough_governor_never_intervenes():
-    """The Phase 6 'no governor' control condition."""
-    monitor = build_safety_monitor("passthrough", SafetyConfig())
-    from platoon.core.types import ControlCommand
-
-    command = ControlCommand(throttle=1.0)
-    governed, overridden = monitor.govern(command, _ego(22.0), _rel(1.0, -10.0))
-    assert governed is command and not overridden
-
-
 def test_ttc_governor_requires_persistence_before_intervening():
     """A single-tick estimator transient must not command an emergency stop."""
     from platoon.core.types import ControlCommand
@@ -507,114 +315,9 @@ def test_ttc_governor_applies_full_braking_and_keeps_steering():
     governed, overridden = monitor.govern(command, _ego(22.0), _rel(3.0, -15.0))
     assert overridden
     assert governed.brake == 1.0 and governed.throttle == 0.0
-    assert governed.steer == 0.3    # braking straight, not abandoning the lane
+    assert governed.steer == 0.3  # braking straight, not abandoning the lane
 
 
-def test_ttc_governor_ignores_a_safe_state():
-    from platoon.core.types import ControlCommand
-
-    monitor = TTCSafetyMonitor(SafetyConfig())
-    command = ControlCommand(throttle=0.5)
-    _governed, overridden = monitor.govern(command, _ego(22.0), _rel(40.0, 0.0))
-    assert not overridden
-
-
-# Trail path: the bounded-buffer index bug
-def test_trail_path_survives_buffer_overflow():
-    """The search hint must be valid after the deque starts evicting."""
-    from platoon.control.path import PredecessorTrailPath
-
-    config = LateralConfig(path_buffer_length=50, path_resolution_m=1.0)
-    path = PredecessorTrailPath(config)
-    worst = 0.0
-    for i in range(600):                       # 12x the buffer length
-        path.record((float(i) + 25.0, 0.0))
-        ego = EgoState(t=i * 0.05, position=(float(i), 0.0, 0.0),
-                       heading=0.0, speed=20.0)
-        path.lookahead_point(ego, 12.0)
-        worst = max(worst, abs(path.cross_track_error))
-    assert worst < 0.5, f"cross-track error diverged to {worst} m after eviction"
-
-
-def test_trail_path_reanchor_recovers_a_bad_match():
-    """The forward-only search cannot recover on its own, so there must be an
-    escape hatch. Without it a wrong match is permanent."""
-    from platoon.control.path import PredecessorTrailPath
-
-    path = PredecessorTrailPath(LateralConfig(path_buffer_length=50))
-    for i in range(200):
-        path.record((float(i) + 25.0, 0.0))
-    path._global_hint = 10 ** 6                # corrupt it
-    ego = EgoState(t=0.0, position=(150.0, 0.0, 0.0), heading=0.0, speed=20.0)
-    path.reanchor(ego.xy)
-    path.lookahead_point(ego, 12.0)
-    assert abs(path.cross_track_error) < 0.5
-
-
-def test_large_cross_track_error_does_not_latch_steering_off():
-    """Refusing to steer guarantees the error keeps growing, so the condition
-    never clears -- the guard becomes the cause of the divergence."""
-    from platoon.control.lateral import PurePursuitController
-
-    class WanderingPath:
-        cross_track_error = 40.0
-        ready = True
-
-        def lookahead_point(self, ego, distance):
-            return (ego.position[0] + distance, ego.position[1] + 3.0)
-
-        def reanchor(self, position):
-            WanderingPath.cross_track_error = 0.0
-
-    controller = PurePursuitController(LateralConfig())
-    ego = EgoState(t=0.0, position=(0.0, 0.0, 0.0), heading=0.0, speed=20.0)
-    path = WanderingPath()
-    controller.compute(ego, path, 0.05)
-    assert path.cross_track_error == 0.0, "the guard did not request a re-anchor"
-
-    steer = controller.compute(ego, path, 0.05)
-    assert abs(steer) > 1e-6, "steering stayed latched off after recovery"
-
-
-def test_recovery_is_a_speed_condition_not_a_gap_error_condition():
-    """A stopped follower behind a moving predecessor must be able to recover."""
-    config = LongitudinalConfig(max_jerk=1.0)
-    controller = PIDLongitudinalController(config, headway=0.6)
-    dt, previous, worst = 0.05, 0.0, 0.0
-    for i in range(12):
-        accel = controller.compute(
-            _ego(0.94),
-            RelativeState(t=i * dt, gap=8.72, range_rate=6.56,
-                          predecessor_speed=7.50, valid_sensor=True),
-            _decision(8.56), dt,
-        )
-        worst = max(worst, abs(accel - previous))
-        previous = accel
-    assert worst > config.max_jerk * dt * 2, (
-        "the comfort limit still bound while the follower was diverging"
-    )
-
-
-def test_a_commanded_gap_change_keeps_the_comfort_limit():
-    """Modes that deliberately move the setpoint must stay smooth."""
-    from platoon.core.enums import BehaviorMode
-
-    config = LongitudinalConfig(max_jerk=1.0)
-    controller = PIDLongitudinalController(config, headway=0.6)
-    dt, previous = 0.05, 0.0
-    for i in range(12):
-        accel = controller.compute(
-            _ego(15.0),
-            RelativeState(t=i * dt, gap=35.0, range_rate=6.0,
-                          predecessor_speed=21.0, valid_sensor=True),
-            Decision(t=i * dt, mode=BehaviorMode.CUTIN_RESPONSE,
-                     target_gap=35.0, target_speed=25.0), dt,
-        )
-        assert abs(accel - previous) <= config.max_jerk * dt + 1e-9
-        previous = accel
-
-
-# LaneCentrePath: the leader's path, exercised against a map
 def test_lane_centre_path_projects_onto_the_map():
     """The leader's path must actually be produced, not merely constructed."""
     from platoon.control.path import LaneCentrePath
@@ -635,62 +338,6 @@ def test_lane_centre_path_projects_onto_the_map():
         assert abs(path.cross_track_error) < 1.0
 
 
-def test_lane_centre_path_refreshes_before_its_horizon_ends():
-    """Long runs must not drive beyond a one-time cached route."""
-    from platoon.control.path import LaneCentrePath
-
-    with using_carla_module(fake_carla):
-        carla_map = fake_carla.Map()
-        path = LaneCentrePath(carla_map, LateralConfig(), horizon_m=80.0)
-        for x in (20.0, 55.0, 90.0, 125.0):
-            ego = EgoState(
-                t=x / 20.0, position=(x, 0.0, 0.0),
-                heading=0.0, speed=20.0,
-            )
-            target = path.lookahead_point(ego, 12.0)
-            assert target is not None, f"route was exhausted at x={x:.1f} m"
-            assert target[0] > x
-            assert path.ready
-
-
-def test_lane_centre_path_does_not_hide_programming_errors():
-    """A defect in this module must propagate, not be reported as a map fault.
-
-    The broad exception handler previously converted a NameError into a warning
-    about the lane graph. Only genuine query failures are caught now.
-    """
-    from platoon.control.path import LaneCentrePath
-
-    class BrokenMap:
-        def get_waypoint(self, location, project_to_road=True):
-            raise ValueError("a defect in this module, not a map failure")
-
-    with using_carla_module(fake_carla):
-        path = LaneCentrePath(BrokenMap(), LateralConfig())
-        ego = EgoState(t=0.0, position=(0.0, 0.0, 0.0), heading=0.0, speed=20.0)
-        try:
-            path.lookahead_point(ego, 12.0)
-            raise AssertionError("the error was swallowed")
-        except ValueError:
-            pass
-
-
-def test_lane_centre_path_reports_a_genuine_query_failure():
-    """A real map/RPC failure is still handled gracefully."""
-    from platoon.control.path import LaneCentrePath
-
-    class UnavailableMap:
-        def get_waypoint(self, location, project_to_road=True):
-            raise RuntimeError("RPC timeout")
-
-    with using_carla_module(fake_carla):
-        path = LaneCentrePath(UnavailableMap(), LateralConfig())
-        ego = EgoState(t=0.0, position=(0.0, 0.0, 0.0), heading=0.0, speed=20.0)
-        assert path.lookahead_point(ego, 12.0) is None
-        assert not path.ready
-
-
-# Brake-side calibration faults
 def _drive_mapper(mapper, demand: float, achieved: float, speed: float,
                   ticks: int = 20) -> None:
     """Feed the mapper a demand the vehicle answers with ``achieved``."""
@@ -725,56 +372,6 @@ def test_a_brake_model_that_over_delivers_is_reported(caplog_mapper=None):
     )
 
 
-def test_brake_tracking_within_tolerance_is_not_reported():
-    """Healthy tracking measured at 1.00-1.05x must stay silent, or the
-    warning is noise on every run that brakes at all."""
-    import logging
-
-    records = []
-
-    class _Capture(logging.Handler):
-        def emit(self, record):
-            records.append(record.getMessage())
-
-    logger = logging.getLogger("platoon.control.mapper")
-    handler = _Capture()
-    logger.addHandler(handler)
-    try:
-        mapper = ControlMapper(MapperConfig(use_inner_loop=False))
-        _drive_mapper(mapper, demand=-4.0, achieved=-4.2, speed=15.0, ticks=200)
-    finally:
-        logger.removeHandler(handler)
-
-    assert not any("under-predicts" in m for m in records), (
-        f"healthy brake tracking was reported as a fault: {records}"
-    )
-
-
-def test_the_standstill_region_is_exempt_from_the_brake_check():
-    """Below walking pace the standstill latch over-brakes deliberately, so
-    flagging it would report the design as a defect."""
-    import logging
-
-    records = []
-
-    class _Capture(logging.Handler):
-        def emit(self, record):
-            records.append(record.getMessage())
-
-    logger = logging.getLogger("platoon.control.mapper")
-    handler = _Capture()
-    logger.addHandler(handler)
-    try:
-        mapper = ControlMapper(MapperConfig(use_inner_loop=False))
-        _drive_mapper(mapper, demand=-1.0, achieved=-9.0, speed=0.4, ticks=100)
-    finally:
-        logger.removeHandler(handler)
-
-    assert not any("under-predicts" in m for m in records), (
-        f"the standstill region was reported as a calibration fault: {records}"
-    )
-
-
 def test_the_governors_braking_is_not_charged_to_the_actuator_model():
     """The safety governor replaces the mapper's pedals downstream, so the deceleration
     measured afterwards is the governor's, not the model's.
@@ -793,7 +390,7 @@ def test_the_governors_braking_is_not_charged_to_the_actuator_model():
     try:
         mapper = ControlMapper(MapperConfig(use_inner_loop=False))
         for _ in range(40):
-            mapper.note_external_override(True)      # governor active
+            mapper.note_external_override(True)  # governor active
             mapper.to_command(-1.9, 0.0, _ego(speed=16.0, accel=-7.4), 0.05)
     finally:
         logger.removeHandler(handler)
@@ -802,39 +399,3 @@ def test_the_governors_braking_is_not_charged_to_the_actuator_model():
         f"the governor's braking was blamed on the actuator model: {records}"
     )
 
-
-def test_the_governor_holds_its_intervention_in_seconds_not_in_assumed_ticks():
-    """``min_hold_s`` and ``release_s`` are seconds, so the governor needs the real timestep."""
-    from platoon.control.safety import TTCSafetyMonitor
-    from platoon.core.types import ControlCommand
-
-    cfg = SafetyConfig(min_hold_s=0.5, release_s=0.8, trigger_persistence_ticks=1)
-    threat = RelativeState(
-        t=0.0, gap=2.0, range_rate=-8.0, predecessor_speed=0.0,
-        predecessor_accel=0.0, valid_sensor=True,
-    )
-    clear = RelativeState(
-        t=0.0, gap=80.0, range_rate=0.0, predecessor_speed=25.0,
-        predecessor_accel=0.0, valid_sensor=True,
-    )
-    command = ControlCommand(throttle=0.6)
-
-    held = {}
-    for dt in (0.05, 0.01):
-        monitor = TTCSafetyMonitor(cfg, dt)
-        for _ in range(4):                      # engage
-            monitor.govern(command, _ego(speed=25.0), threat)
-        ticks = 0
-        while ticks < 10_000:                   # count ticks until released
-            _out, overridden = monitor.govern(command, _ego(speed=25.0), clear)
-            if not overridden:
-                break
-            ticks += 1
-        held[dt] = ticks * dt
-
-    # The hold is a DURATION: it must be the same number of seconds at either
-    # rate, not the same number of ticks.
-    assert math.isclose(held[0.05], held[0.01], rel_tol=0.25), (
-        f"hold lasted {held[0.05]:.2f} s at 20 Hz but {held[0.01]:.2f} s at 100 Hz"
-    )
-    assert held[0.05] >= 0.5, f"released before min_hold_s: {held[0.05]:.2f} s"

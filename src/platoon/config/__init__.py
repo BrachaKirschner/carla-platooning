@@ -5,11 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-# Re-exports are resolved lazily (PEP 562). Importing a submodule must not drag
-# in the whole package: eager re-exports here previously made `carla_api` --
-# a dependency-free leaf -- pull in the entire simulation stack, which created
-# an import cycle with `vehicles`. Lazy access removes that by construction and
-# keeps `from platoon.config import X` working unchanged.
+# Lazy exports keep schema-only imports from loading the YAML-backed manager.
 _EXPORTS = {
     "ConfigManager": "manager",
     "RootConfig": "schema",

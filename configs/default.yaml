@@ -10,14 +10,14 @@
 # =============================================================================
 
 experiment:
-  name: phase0_foundation
+  name: carla_setup
   description: >-
-    Phase 0 validation: synchronous world setup, deterministic ticking,
+    CARLA setup validation: synchronous world setup, deterministic ticking,
     platoon spawning with matched physics, and the telemetry pipeline.
     No control logic is active yet.
   scenario: steady_cruise
   repetitions: 1
-  tags: [phase0, infrastructure]
+  tags: [carla_setup, infrastructure]
   # Simulation seconds excluded from KPI accumulation. The platoon spawns at a
   # gap that is generally not the policy's desired gap at cruise, so the
   # opening seconds are a deliberate gap-closing manoeuvre. Telemetry still
@@ -30,7 +30,7 @@ experiment:
   # Low-speed ticks are counted and their peak reported, never discarded.
   comfort_min_speed_ms: 5.0
 
-# A foreign vehicle merging into the platoon gap (Phase 5). Disabled by
+# A foreign vehicle merging into the platoon gap. Disabled by
 # default; requires control.planner: fsm, since the simpler planners have no
 # CUTIN_RESPONSE state and would keep regulating against a vehicle that is no
 # longer ahead.
@@ -49,24 +49,23 @@ cutin:
   steer_gain: 0.08
   heading_gain: 0.9
 
-# Scripted leader speed profile. The leader is deliberately NOT driven by
-# CARLA's TrafficManager: repeated experiments need a leader whose velocity
-# trajectory is identical across repetitions and conditions.
+# Platoon formation and eligibility supervision. Scenario overlays
+# enable this explicitly; ordinary experiments retain their existing start.
+lifecycle:
+  enabled: false
+  start_unjoined: false
+  condition: weather
+  unsafe_time_s: 45.0
+  safe_again_time_s: null
+  unsafe_weather_preset: HardRainNoon
+  safe_weather_preset: ClearNoon
+  abort_dwell_s: 1.0
+  reform_dwell_s: 5.0
+
+# Scripted leader speed profile.
 leader:
-  # The leader drives on the project's own lane-follower, which is what
-  # Phases 1-6 measured.
-  #
-  # This was briefly set true, delegating the leader's STEERING to CARLA's
-  # Traffic Manager on the grounds that hand-rolling lane following added a
-  # class of map-dependent failure the project is not about (see
-  # docs/development/PHASE7.md A7), while the SPEED still followed the profile
-  # below. That second half was not true. CARLA's autopilot is all-or-nothing:
-  # the Traffic Manager applies its own control every tick and discards the
-  # client's, so the leader's pedals were the TM's, not ours. Measured on
-  # Town04/0.9.16: a leader commanding full throttle for a constant 80 km/h
-  # decelerated at up to 11.7 m/s^2 and fell to 35 km/h within 2 s of the
-  # start, and the followers ran into it. The leader's velocity is the
-  # independent variable of every experiment here and cannot be delegated.
+  # Traffic Manager controls steering and pedals together. It is disabled so
+  # the scripted speed profile remains the experiment input.
   use_autopilot: false
   profile: constant        # {constant, step, sine, brake, ramp}
   cruise_speed_kmh: 80.0
@@ -96,7 +95,9 @@ carla:
   # enough uninterrupted straight lane for a 5-truck platoon plus manoeuvres.
   # Town06 is the alternative (long straights, merge lanes).
   map_name: Town04
-  reload_map: true
+  # Normal runs reuse Town04 and remove their own actors during teardown.
+  # Set true only when an explicit world reset is needed.
+  reload_map: false
   enforce_version_match: true
 
 simulation:
@@ -171,6 +172,9 @@ spacing:
   # feedforward; the degraded value below is what sensor-only ACC needs.
   time_headway_s: 0.6
   degraded_time_headway_s: 1.4
+  # Ordinary ACC spacing after the platoon has dissolved. At 80 km/h this is
+  # 48 m bumper-to-bumper, visibly distinct from the 21.3 m cooperative gap.
+  independent_time_headway_s: 1.8
   fixed_gap_m: 30.0        # the brief's nominal gap; used by constant_distance
   min_gap_m: 5.0
   max_gap_m: 120.0
@@ -189,13 +193,11 @@ sensors:
     location: [2.5, 0.0, 1.0]
     rotation_pitch_deg: 0.0
     # MEASURED noise of this radar, used for the clustering bias correction.
-    # A hardware property, NOT filter tuning -- estimation.range_std is the
-    # separate, tunable quantity the Kalman filter assumes. Must be measured
-    # against the real CARLA radar, exactly as the throttle map was.
+    # Measured sensor noise. estimation.range_std is the filter assumption.
     range_noise_std: 0.08
     range_rate_noise_std: 0.04
   lidar:
-    # Secondary. Enabled in Phase 5 for cut-in detection; off by default
+    # Secondary. Enabled for cut-in detection; off by default
     # because dense point-cloud processing is the only real compute risk.
     enabled: false
     channels: 32
@@ -225,15 +227,14 @@ sensors:
   collision: true
   obstacle: false
 
-# Target association and gap filtering (Phase 2).
+# Target association and gap filtering.
 estimation:
-  # ground_truth needs no sensors and is the Phase 6 control condition that
+  # ground_truth needs no sensors and is the ablation control condition that
   # isolates estimator error from controller error. Scenarios testing
   # perception set this to "sensor" explicitly.
   estimator: ground_truth
   # Ground speed below which a return is treated as infrastructure, m/s.
-  # Deliberately low: a STOPPED vehicle is a genuine hazard, so that case is
-  # handled by the safety governor, not by the clutter filter.
+  # Low enough to retain a stopped vehicle as a possible target.
   min_target_speed: 2.0
   lane_half_width: 1.8       # lateral gate about the predicted lane arc, m
   cluster_radius: 3.0        # returns this close belong to one object, m
@@ -255,7 +256,7 @@ estimation:
 
 v2v:
   # CARLA models no communication, so every property here is defined by us and
-  # swept in Phase 6.
+  # swept in the controller ablations.
   enabled: true
   send_rate_hz: 10.0
   # 50 ms is representative of ITS-G5/C-V2X one-way latency. Must be at least
@@ -273,8 +274,7 @@ v2v:
   # because following at the cooperative headway WITHOUT the acceleration
   # feedforward is the unsafe state.
   degrade_after_s: 0.5
-  # Sustained link health before closing back up. Deliberately much longer:
-  # reopening the gap is cheap and safe, closing it is neither.
+  # Require a stable link before closing the gap again.
   recover_after_s: 3.0
   # Maximum rate of change of the commanded GAP during a degraded transition,
   # m/s. Expressed in gap units, not headway units: a headway rate is
@@ -286,14 +286,14 @@ v2v:
 control:
   longitudinal:
     controller: cacc
-    # Selected by scripts/tune_gains.py against the offline vehicle model.
+    # Selected by tools/tune_gains.py against the offline vehicle model.
     # RE-TUNE against your CARLA build before reporting results: kd=0.60 was
     # measurably under-damped at h=0.6 s (2.7 m peak error under a leader step,
     # and an error gain above 1 -- the disturbance grew along the string).
     kp: 0.60
     ki: 0.02
     kd: 1.40
-    # V2V acceleration feedforward. Setting this to 0.0 IS the Phase 6
+    # V2V acceleration feedforward. Setting this to 0.0 is the ablation
     # "ACC vs CACC" ablation -- it is the term that buys string stability.
     kff: 0.55
     integral_limit: 2.0
@@ -311,14 +311,14 @@ control:
     # and feeding it forward unfiltered amplifies that ripple DOWN the string
     # even while the spacing error attenuates (measured: 0.0055 -> 0.0810
     # m/s^2/tick, peak jerk 4.99 against a 1.0 KPI). 2.0 Hz was selected by
-    # measurement across the excitation band -- see docs/development/PHASE4.md §3.3.
+    # measurement across the excitation band -- see docs/REPORT.md, Section 5.3.
     kff_filter_hz: 2.0
     # Fraction of max_jerk the controller commands, leaving margin for the
     # plant's own amplification. DEFAULTS TO 1.0 (no margin): the
     # amplification was measured at 27% where the pedal repeatedly crosses the
     # throttle/brake boundary and ~0% where it does not, so a blanket margin
     # costs tracking where it buys nothing. Scenarios that traverse the
-    # crossover set it explicitly -- see docs/development/PHASE5.md.
+    # crossover set it explicitly -- see docs/REPORT.md, Section 5.4.
     jerk_command_fraction: 1.0
     # Outer speed governor. An ACC takes min(gap-control, speed-control);
     # without it the follower accelerates without limit when the gap is large.
@@ -329,12 +329,15 @@ control:
   mapper:
     # Fitted coefficients from scripts/calibrate_throttle.py. Empty -> the
     # schema defaults below, which are order-of-magnitude only.
+    # A scenario may select a validated vehicle-specific file explicitly.
     calibration_path: ""
     a_max_0: 2.2             # max tractive acceleration, m/s^2
     specific_power: 17.6     # power/mass, m^2/s^3 (caps accel at high speed)
     roll_c0: 0.15            # rolling resistance, m/s^2
     drag_c2: 0.0006          # aerodynamic term, contributes drag_c2*v^2
     brake_authority: 6.0     # additional deceleration at full brake, m/s^2
+    throttle_exponent: 1.0   # overwritten by a live calibration
+    brake_exponent: 1.0
     # Residual inner loop, in ACCELERATION units. Correcting the pedal instead
     # would break continuity at the throttle/brake crossover and inject jerk.
     use_inner_loop: true
@@ -362,7 +365,7 @@ control:
     lookahead_min_m: 6.0
     lookahead_max_m: 30.0
     wheelbase_m: 4.0
-    max_steer_rad: 0.7
+    max_steer_rad: 0.5       # matched to the CARLA Cola truck on Town04
     max_steer_rate: 2.0
     path_resolution_m: 1.0
     path_buffer_length: 400
@@ -383,18 +386,18 @@ control:
     # is also unstable: TTC recovers BECAUSE the brake took effect.
     min_hold_s: 0.5
     release_s: 0.8
-  # Independent governor. "passthrough" is the Phase 6 "no governor" control
+  # Independent governor. "passthrough" is the "no governor" ablation
   # condition, not a convenience switch.
   safety_monitor: passthrough
   # Tactical planner. "fixed" and "comm_aware" are retained permanently as
-  # Phase 6 control conditions isolating what the FSM contributes.
+  # Ablation conditions isolating what the FSM contributes.
   planner: comm_aware      # {fixed, comm_aware, fsm}
 
 logging:
   output_root: runs
   flush_every: 100
   write_csv: true
-  write_parquet: false     # enable for Phase 6 batch sweeps
+  write_parquet: false     # enable for batch experiments
   console_level: INFO
   file_level: DEBUG
   # Supports the real-time feasibility argument, kept separate from the

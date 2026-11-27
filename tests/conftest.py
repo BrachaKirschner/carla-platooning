@@ -18,7 +18,7 @@ for path in (str(_SRC), str(Path(__file__).resolve().parent)):
 CONFIG_DIR = _ROOT / "configs"
 DEFAULT_CONFIG = CONFIG_DIR / "default.yaml"
 
-try:  # pytest is optional; the suite also runs under tests/run_tests.py
+try:  # The application has no pytest dependency; pytest is used only for tests.
     import pytest
 except ImportError:  # pragma: no cover
     pytest = None  # type: ignore[assignment]

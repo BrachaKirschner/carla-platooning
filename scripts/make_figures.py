@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Regenerate every figure in the reports from archived run artefacts."""
+"""Regenerate the figures used in the project report."""
 
 from __future__ import annotations
 
 import argparse
 import csv
-import json
 import math
 import subprocess
 import sys
@@ -36,8 +35,8 @@ def _require_matplotlib():
         print(
             f"{RED}matplotlib is required for figure generation.{RESET}\n"
             f"  pip install -e \".[analysis]\"\n"
-            f"It is deliberately optional: the simulation, tests and\n"
-            f"verify_all.py all run with numpy and pyyaml alone.",
+            f"It is optional: the simulation and tests run with numpy and\n"
+            f"pyyaml alone.",
             file=sys.stderr,
         )
         raise SystemExit(2)
@@ -89,61 +88,6 @@ def _series(rows: Sequence[dict], index: str, column: str) -> Tuple[List[float],
 
 
 # Figures
-def figure_string_stability(plt, out: Path, force: bool) -> Optional[Path]:
-    """Error gain against feedforward, across the excitation band.
-
-    Plot the string-stability gain and its threshold at 1.
-    """
-    data_path = _CACHE / "string_stability.json"
-    if force or not data_path.exists():
-        data_path.parent.mkdir(parents=True, exist_ok=True)
-        _run([
-            "scripts/sweep_string_stability.py", "--offline",
-            "--kff", "0.0", "0.2", "0.4", "0.58",
-            "--frequencies", "0.0667", "0.125",
-            "--set", "simulation.max_ticks=3000",
-            "--out", str(data_path),
-        ])
-    if not data_path.exists():
-        return None
-
-    results = json.loads(data_path.read_text())["results"]
-    frequencies = sorted({r["frequency_hz"] for r in results})
-
-    # Both metrics are plotted, not just the worst-case one, because on the offline
-    # fixture's closed test loop they tell different stories: the ≥8-period window this
-    # measurement needs is longer than one lap, so whichever single follower is crossing
-    # the lap join when a run happens to sample it absorbs a re
-    figure, axis = plt.subplots()
-    colours = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    for colour, frequency in zip(colours, frequencies):
-        rows = sorted(
-            (r for r in results if r["frequency_hz"] == frequency),
-            key=lambda r: r["kff"],
-        )
-        kffs = [r["kff"] for r in rows]
-        axis.plot(kffs, [r["peak_gain"] for r in rows],
-                  marker="o", linestyle="--", color=colour, alpha=0.5,
-                  label=f"{frequency:.4f} Hz, worst pairwise gain")
-        axis.plot(kffs, [r["mean_gain"] for r in rows],
-                  marker="s", color=colour,
-                  label=f"{frequency:.4f} Hz, string-wide gain")
-
-    # The stability boundary is the point of the figure, so it is drawn, not
-    # left to the reader to infer from the axis.
-    axis.axhline(1.0, color="crimson", linestyle="--", linewidth=1.0)
-    axis.text(0.01, 1.002, "string stability boundary", color="crimson",
-              fontsize=8, va="bottom")
-    axis.set_xlabel("feedforward gain $k_{ff}$")
-    axis.set_ylabel(r"error gain $|\Gamma|$")
-    axis.set_title("String stability: string-wide gain falls below 1, worst pairwise gain does not")
-    axis.legend(title="excitation", fontsize=8)
-    path = out / "fig1_string_stability.png"
-    figure.savefig(path)
-    plt.close(figure)
-    return path
-
-
 def figure_acc_vs_cacc(plt, out: Path, force: bool) -> Optional[Path]:
     """Spacing-error traces down the platoon, with and without feedforward."""
     figure, axes = plt.subplots(1, 2, figsize=(10.0, 4.0), sharey=True)
@@ -156,8 +100,8 @@ def figure_acc_vs_cacc(plt, out: Path, force: bool) -> Optional[Path]:
         data_dir = _CACHE / tag
         if force or not data_dir.exists():
             _run([
-                "scripts/run_phase5.py", "--offline", "--quiet",
-                "--config", "configs/scenarios/phase4_string_stability.yaml",
+                "scripts/run_safety_scenarios.py", "--offline", "--quiet",
+                "--config", "configs/scenarios/acc_cacc_string_stability.yaml",
                 "--set", f"control.longitudinal.kff={kff}",
                 "--set", "simulation.max_ticks=3000",
                 "--set", f"logging.output_root={data_dir}",
@@ -195,58 +139,13 @@ def figure_acc_vs_cacc(plt, out: Path, force: bool) -> Optional[Path]:
     return path
 
 
-def figure_ablations(plt, out: Path, force: bool) -> Optional[Path]:
-    """Ablation summary with confidence intervals.
-
-    Log scale: the constant-distance arm is three orders of magnitude worse
-    than the others, and a linear axis would render every other comparison as
-    a flat line at zero.
-    """
-    data_path = _CACHE / "ablations.json"
-    if force or not data_path.exists():
-        data_path.parent.mkdir(parents=True, exist_ok=True)
-        _run(["scripts/run_ablations.py", "--offline", "--repetitions", "5",
-              "--out", str(data_path)], timeout=5400)
-    if not data_path.exists():
-        return None
-
-    studies = json.loads(data_path.read_text())
-    metric = "peak_abs_gap_error"
-    labels, means, errors, colours = [], [], [], []
-    palette = {"perception": "#4C72B0", "feedforward": "#55A868",
-               "spacing": "#C44E52", "planner": "#8172B2", "governor": "#CCB974"}
-
-    for study in ("perception", "feedforward", "spacing", "planner", "governor"):
-        entry = studies.get(study)
-        if not entry or metric not in entry["summaries"]:
-            continue
-        for arm, stats in entry["summaries"][metric].items():
-            labels.append(f"{study}\n{arm}")
-            means.append(stats["mean"])
-            errors.append((stats["ci95_high"] - stats["ci95_low"]) / 2.0)
-            colours.append(palette.get(study, "grey"))
-
-    figure, axis = plt.subplots(figsize=(11.0, 4.2))
-    positions = range(len(labels))
-    axis.bar(positions, means, yerr=errors, capsize=3, color=colours, alpha=0.85)
-    axis.set_yscale("log")
-    axis.set_xticks(list(positions))
-    axis.set_xticklabels(labels, fontsize=7, rotation=45, ha="right")
-    axis.set_ylabel("peak |spacing error| (m, log scale)")
-    axis.set_title("Ablation study: peak spacing error, mean with 95% CI (n=5)")
-    path = out / "fig3_ablations.png"
-    figure.savefig(path)
-    plt.close(figure)
-    return path
-
-
 def figure_cutin(plt, out: Path, force: bool) -> Optional[Path]:
     """Gap and behaviour mode through a cut-in."""
     data_dir = _CACHE / "cutin"
     if force or not data_dir.exists():
         _run([
-            "scripts/run_phase5.py", "--offline", "--quiet",
-            "--config", "configs/scenarios/phase5_cutin.yaml",
+            "scripts/run_safety_scenarios.py", "--offline", "--quiet",
+            "--config", "configs/scenarios/cutin.yaml",
             "--set", f"logging.output_root={data_dir}",
         ])
     runs = sorted(data_dir.glob("*")) if data_dir.exists() else []
@@ -289,8 +188,8 @@ def figure_degradation(plt, out: Path, force: bool) -> Optional[Path]:
     data_dir = _CACHE / "v2v_loss"
     if force or not data_dir.exists():
         _run([
-            "scripts/run_phase3.py", "--offline", "--quiet",
-            "--config", "configs/scenarios/phase3_v2v_loss.yaml",
+            "scripts/run_v2v_experiments.py", "--offline", "--quiet",
+            "--config", "configs/scenarios/v2v_outage.yaml",
             "--outage", "40", "55",
             "--set", f"logging.output_root={data_dir}",
         ])
@@ -320,9 +219,7 @@ def figure_degradation(plt, out: Path, force: bool) -> Optional[Path]:
 
 
 _FIGURES = (
-    ("string stability (headline result)", figure_string_stability),
     ("ACC vs CACC disturbance propagation", figure_acc_vs_cacc),
-    ("ablation summary", figure_ablations),
     ("cut-in response", figure_cutin),
     ("V2V degradation", figure_degradation),
 )

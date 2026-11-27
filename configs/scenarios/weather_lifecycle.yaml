@@ -1,0 +1,73 @@
+# Full platoon lifecycle: form, cruise, dissolve in hard rain, then re-form.
+
+includes: [tactical_cruise.yaml]
+
+experiment:
+  name: weather_lifecycle
+  description: >-
+    Trucks begin outside cooperative spacing, form a platoon, cruise normally,
+    dissolve after sustained hard rain, open to independent ACC spacing without
+    V2V fusion/feedforward, and re-form after clear weather remains stable.
+  scenario: weather_lifecycle
+  tags: [safety_scenarios, lifecycle, formation, abort, weather, reform]
+  kpi_settle_s: 10.0
+
+platoon:
+  # A leader/follower pair isolates lifecycle behaviour. The separate ACC/CACC comparison
+  # experiment retains the three-truck string-stability evaluation.
+  size: 2
+  target_cruise_kmh: 60.0
+  initial_speed_kmh: 60.0
+  # This matches the FSM's conservative JOIN envelope at 60 km/h, so
+  # formation begins without an artificial opening transient.
+  initial_gap_m: 25.0
+
+leader:
+  # Lifecycle logic, rather than motorway-speed disturbance rejection, is the
+  # independent variable in this experiment.  Sixty km/h leaves a 20 m
+  # difference between cooperative and independent headways while avoiding
+  # the Cola truck's high-speed coast/brake dead zone.
+  cruise_speed_kmh: 60.0
+
+lifecycle:
+  enabled: true
+  start_unjoined: true
+  condition: weather
+  # Rendering made formation settle later in one campaign, leaving only 2.6 s
+  # before rain. Seven extra seconds retain more than the required 5 s even
+  # under that observed delay without changing the formation criterion.
+  unsafe_time_s: 45.0
+  # Hold the unsuitable interval until independent ACC has actually settled
+  # at its 1.8 s headway; weather clearance is not timed to an overshoot peak.
+  safe_again_time_s: 75.0
+  unsafe_weather_preset: HardRainNoon
+  safe_weather_preset: ClearNoon
+  abort_dwell_s: 1.0
+  reform_dwell_s: 5.0
+
+simulation:
+  # Leave enough time to prove stable re-formation, then finish before the
+  # Town04 interchange.  Route choice at that junction is outside this
+  # eligibility experiment and previously contaminated its result.
+  max_ticks: 2300
+
+sensors:
+  radar:
+    # Independent following uses a substantially larger gap, and the second
+    # follower must retain its predecessor through the whole transition.
+    range_m: 200.0
+    # The lifecycle route contains bends. An ordinary driver's forward
+    # perception cannot disappear merely because the predecessor is outside
+    # the narrow 15 degree platooning cone while the gap is being enlarged.
+    horizontal_fov_deg: 30.0
+
+v2v:
+  # Formation/dissolution is tactical rather than an emergency. A slower
+  # setpoint ramp gives the physical trucks time to open and close comfortably.
+  gap_transition_rate_ms: 1.0
+
+control:
+  longitudinal:
+    # Retain the validated tactical controller; only its command slew is made
+    # conservative for the long supervisory transitions.
+    jerk_command_fraction: 0.30

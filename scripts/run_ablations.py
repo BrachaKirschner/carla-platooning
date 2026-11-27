@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 6: the ablation study."""
+"""Run the controller ablation study."""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ STUDIES: Dict[str, Tuple[str, List[Condition]]] = {
         [
             Condition("constant_distance",
                       {"spacing.policy": "constant_distance"},
-                      "the string-unstable baseline retained since Phase 0"),
+                      "the string-unstable baseline retained since CARLA setup"),
             Condition("time_headway", {"spacing.policy": "constant_time_headway"},
                       "the project default"),
         ],
@@ -79,9 +79,9 @@ STUDIES: Dict[str, Tuple[str, List[Condition]]] = {
         "What does the tactical FSM contribute?",
         [
             Condition("fixed_mode", {"control.planner": "fixed"},
-                      "no tactical logic: the Phase 1 planner"),
+                      "no tactical logic: the Gap control planner"),
             Condition("fsm", {"control.planner": "fsm"},
-                      "the Phase 5 behaviour FSM"),
+                      "the Safety scenarios behaviour FSM"),
         ],
     ),
     # NOTE: this study overrides the base scenario. On the benign leader step
@@ -107,11 +107,11 @@ STUDIES: Dict[str, Tuple[str, List[Condition]]] = {
     ),
 }
 
-# Perception must be compared in a benign condition.  On the disturbed Phase 6
+# Perception must be compared in a benign condition.  On the disturbed Evaluation
 # base, different estimator noise can trigger the nonlinear safety governor at
 # different times; the resulting control errors then measure both perception
 # and emergency intervention.  All other studies retain the disturbed base.
-_PERCEPTION_BASE = _ROOT / "configs" / "scenarios" / "phase3_steady_cruise.yaml"
+_PERCEPTION_BASE = _ROOT / "configs" / "scenarios" / "v2v_steady_cruise.yaml"
 
 
 def _offline_context():
@@ -139,7 +139,7 @@ def _execute(manager: ConfigManager, repetition: int) -> Dict[str, float]:
                                     noise_seed=sim.seeds.seed_for('radar_noise'))
             for v in sim.vehicles
         }
-        sim.tick()
+        sim.prime_sensors(suites)
         pipeline = PlatoonPipeline(
             sim.vehicles, config, sim.world.get_map(),
             profile_start_time=sim.clock.sim_time,
@@ -241,10 +241,10 @@ def _report_study(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Phase 6 ablation study")
+    parser = argparse.ArgumentParser(description="Run the controller ablation study")
     parser.add_argument(
         "--config",
-        default=str(_ROOT / "configs" / "scenarios" / "phase6_ablation_base.yaml"),
+        default=str(_ROOT / "configs" / "scenarios" / "ablation_base.yaml"),
         help="disturbance base used by every study except perception",
     )
     parser.add_argument(
@@ -280,7 +280,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     selected = args.study or sorted(STUDIES)
 
-    print(f"\n{BOLD}Phase 6 -- ablation study{RESET}")
+    print(f"\n{BOLD}Controller ablation study{RESET}")
     print(f"{DIM}{'=' * 78}{RESET}\n")
     print(f"base       : {base.config.experiment.name} ({base.hash})")
     print(f"repetitions: {repetitions} per condition "

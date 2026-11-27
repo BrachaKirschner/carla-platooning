@@ -4,14 +4,13 @@
 # degrade before cooperative following must fall back to sensor-only ACC?
 # The sweep runner varies dropout_probability and latency_mean_s across runs.
 
-includes: [../default.yaml]
+includes: [v2v_steady_cruise.yaml]
 
 experiment:
   name: v2v_degradation
   description: >-
-    Sweeps V2V dropout and latency to locate the boundary at which the CACC
-    feedforward stops providing a string-stability benefit and DEGRADED mode
-    should engage.
+    Moderate packet loss and latency that should remain usable without a
+    false fallback. Heavier burst loss is tested separately.
   scenario: v2v_degradation
   repetitions: 5
   tags: [sweep, v2v, robustness]
@@ -23,4 +22,8 @@ v2v:
   latency_jitter_s: 0.03
 
 simulation:
-  max_ticks: 2400             # 120 s
+  max_ticks: 700              # same road segment as the steady baseline
+
+control:
+  longitudinal:
+    jerk_command_fraction: 0.75

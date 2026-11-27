@@ -6,6 +6,8 @@ import copy
 import dataclasses
 import hashlib
 import json
+import math
+import types
 import typing
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Union, get_args, get_origin
@@ -27,25 +29,26 @@ def _is_dataclass_type(tp: Any) -> bool:
 
 def _unwrap_optional(tp: Any) -> Any:
     """Reduce ``Optional[X]`` to ``X``; leave other unions alone."""
-    if get_origin(tp) is Union:
+    if get_origin(tp) in (Union, types.UnionType):
         args = [a for a in get_args(tp) if a is not _NoneType]
         if len(args) == 1:
             return args[0]
     return tp
 
 
-def _coerce(value: Any, tp: Any, path: str) -> Any:
-    """Coerce a YAML-derived value to the declared field type.
+def _allows_none(tp: Any) -> bool:
+    return tp is Any or tp is _NoneType or _NoneType in get_args(tp)
 
-    YAML gives us str/int/float/bool/list/dict. The schema declares tuples,
-    floats and Optionals. Coercing here -- with the field path in the error
-    message -- turns a confusing downstream ``TypeError`` into a precise
-    configuration complaint.
-    """
+
+def _coerce(value: Any, tp: Any, path: str) -> Any:
+    """Convert a loaded value to its declared field type."""
+    optional = _allows_none(tp)
     tp = _unwrap_optional(tp)
 
     if value is None:
-        return None
+        if optional:
+            return None
+        raise ConfigValidationError("null is not allowed", path)
 
     origin = get_origin(tp)
 
@@ -56,7 +59,7 @@ def _coerce(value: Any, tp: Any, path: str) -> Any:
             )
         return _from_dict(tp, value, path)
 
-    if origin in (tuple,):
+    if origin is tuple:
         args = get_args(tp)
         if not isinstance(value, (list, tuple)):
             raise ConfigValidationError(
@@ -71,7 +74,7 @@ def _coerce(value: Any, tp: Any, path: str) -> Any:
             )
         return tuple(_coerce(v, a, f"{path}[{i}]") for i, (v, a) in enumerate(zip(value, args)))
 
-    if origin in (list,):
+    if origin is list:
         args = get_args(tp)
         inner = args[0] if args else Any
         if not isinstance(value, (list, tuple)):
@@ -112,14 +115,15 @@ def _coerce(value: Any, tp: Any, path: str) -> Any:
     if tp is float:
         if isinstance(value, bool):
             raise ConfigValidationError(f"expected a float, got boolean {value!r}", path)
-        if isinstance(value, (int, float)):
-            return float(value)
-        if isinstance(value, str):
-            try:
-                return float(value)
-            except ValueError as exc:
-                raise ConfigValidationError(f"expected a float, got {value!r}", path) from exc
-        raise ConfigValidationError(f"expected a float, got {value!r}", path)
+        if not isinstance(value, (int, float, str)):
+            raise ConfigValidationError(f"expected a float, got {value!r}", path)
+        try:
+            result = float(value)
+        except (OverflowError, ValueError) as exc:
+            raise ConfigValidationError(f"expected a float, got {value!r}", path) from exc
+        if not math.isfinite(result):
+            raise ConfigValidationError(f"expected a finite float, got {value!r}", path)
+        return result
 
     if tp is str:
         if isinstance(value, str):
@@ -135,6 +139,13 @@ def _from_dict(cls: type, data: Mapping[str, Any], path: str = "") -> Any:
     """Build a dataclass from a mapping, rejecting unknown keys."""
     hints = typing.get_type_hints(cls)
     fields = {f.name: f for f in dataclasses.fields(cls)}
+
+    invalid_keys = [key for key in data if not isinstance(key, str)]
+    if invalid_keys:
+        raise ConfigValidationError(
+            f"configuration keys must be strings, got {invalid_keys[0]!r}",
+            path or cls.__name__,
+        )
 
     unknown = set(data) - set(fields)
     if unknown:
@@ -159,7 +170,7 @@ def _from_dict(cls: type, data: Mapping[str, Any], path: str = "") -> Any:
 
 
 def _suggest(word: str, candidates: Sequence[str]) -> Optional[str]:
-    """Cheap closest-match suggestion for typo diagnostics."""
+    """Return the closest key name for typo diagnostics."""
     import difflib
 
     matches = difflib.get_close_matches(word, candidates, n=1, cutoff=0.6)
@@ -184,11 +195,7 @@ def config_to_dict(config: Any) -> Dict[str, Any]:
 
 
 def config_hash(config: Any, length: int = 8) -> str:
-    """Stable SHA-256 digest of the resolved configuration.
-
-    Sorted keys and a canonical separator make the digest independent of YAML
-    key order, so reordering a file does not invent a "new" configuration.
-    """
+    """Return a stable digest of the resolved configuration."""
     payload = json.dumps(config_to_dict(config), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:length]
 
@@ -205,23 +212,35 @@ def _deep_merge(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> Dict[str
     return result
 
 
-def _parse_scalar(text: str) -> Any:
-    """Parse a CLI override value using YAML scalar rules."""
+def _parse_override_value(text: str, key: str) -> Any:
+    """Parse a CLI override value as YAML."""
+    if not text:
+        raise ConfigError(
+            f"empty value for --set key {key!r}; use null or a quoted empty string"
+        )
     try:
         return yaml.safe_load(text)
-    except yaml.YAMLError:
-        return text
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML value for --set key {key!r}: {exc}") from exc
 
 
 def _apply_dotted(data: Dict[str, Any], dotted: str, value: Any) -> None:
     """Apply ``a.b.c=value`` into a nested dict, creating intermediates."""
     parts = dotted.split(".")
+    if any(not part for part in parts):
+        raise ConfigError(f"invalid dotted configuration key {dotted!r}")
     node = data
-    for part in parts[:-1]:
-        nxt = node.get(part)
-        if not isinstance(nxt, dict):
+    for index, part in enumerate(parts[:-1]):
+        if part not in node:
             nxt = {}
             node[part] = nxt
+        else:
+            nxt = node[part]
+        if not isinstance(nxt, dict):
+            prefix = ".".join(parts[: index + 1])
+            raise ConfigError(
+                f"cannot set {dotted!r}; {prefix!r} is not a configuration section"
+            )
         node = nxt
     node[parts[-1]] = value
 
@@ -257,7 +276,7 @@ class ConfigManager:
 
         for candidate in ([path] if path else []) + list(overlays):
             file_path = Path(candidate)
-            merged = _deep_merge(merged, cls._resolve_file(file_path, sources, set()))
+            merged = _deep_merge(merged, cls._resolve_file(file_path, sources, ()))
 
         if overrides:
             merged = _deep_merge(merged, overrides)
@@ -267,7 +286,8 @@ class ConfigManager:
             if "=" not in item:
                 raise ConfigError(f"malformed --set argument {item!r}; expected key=value")
             key, _, raw = item.partition("=")
-            _apply_dotted(merged, key.strip(), _parse_scalar(raw.strip()))
+            key = key.strip()
+            _apply_dotted(merged, key, _parse_override_value(raw.strip(), key))
         if set_args:
             sources.append("<cli>")
 
@@ -280,24 +300,34 @@ class ConfigManager:
         cls,
         path: Path,
         sources: list[str],
-        seen: set[Path],
+        stack: tuple[Path, ...],
     ) -> Dict[str, Any]:
         """Read a YAML file and merge in its ``includes:`` chain, recursively."""
         resolved = path.resolve()
-        if resolved in seen:
-            chain = " -> ".join(p.name for p in seen) + f" -> {resolved.name}"
+        if resolved in stack:
+            cycle_start = stack.index(resolved)
+            cycle = stack[cycle_start:] + (resolved,)
+            chain = " -> ".join(str(p) for p in cycle)
             raise ConfigError(f"circular include detected: {chain}")
-        seen = seen | {resolved}
+        stack = stack + (resolved,)
 
         data = cls._read_yaml(resolved)
-        includes = data.pop("includes", []) or []
+        includes = data.pop("includes", [])
         if isinstance(includes, str):
             includes = [includes]
+        elif not isinstance(includes, list):
+            raise ConfigError(
+                f"invalid includes in {resolved}: expected a path or list of paths"
+            )
 
         merged: Dict[str, Any] = {}
-        for included in includes:
+        for index, included in enumerate(includes):
+            if not isinstance(included, str) or not included:
+                raise ConfigError(
+                    f"invalid includes[{index}] in {resolved}: expected a non-empty path string"
+                )
             included_path = (resolved.parent / included).resolve()
-            merged = _deep_merge(merged, cls._resolve_file(included_path, sources, seen))
+            merged = _deep_merge(merged, cls._resolve_file(included_path, sources, stack))
 
         merged = _deep_merge(merged, data)
         sources.append(str(resolved))
@@ -312,6 +342,8 @@ class ConfigManager:
                 data = yaml.safe_load(handle)
         except yaml.YAMLError as exc:
             raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
+        except (OSError, UnicodeError) as exc:
+            raise ConfigError(f"could not read configuration file {path}: {exc}") from exc
         if data is None:
             return {}
         if not isinstance(data, dict):
@@ -347,12 +379,7 @@ class ConfigManager:
         return out
 
     def derive(self, **dotted: Any) -> "ConfigManager":
-        """Return a new manager with dotted overrides applied.
-
-        Used by the Phase 6 sweep runner to generate parameter variants
-        without mutating the original -- each variant gets its own hash and
-        therefore its own run directory.
-        """
+        """Return a new manager with dotted or ``__`` shorthand overrides."""
         data = self.to_dict()
         for key, value in dotted.items():
             _apply_dotted(data, key.replace("__", "."), value)

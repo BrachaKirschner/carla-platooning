@@ -1,0 +1,37 @@
+# V2V experiments robustness: a total V2V blackout mid-run.
+#
+#   python scripts/run_v2v_experiments.py --offline --config configs/scenarios/v2v_outage.yaml \
+#       --outage 40 55
+#
+# The scenario the DEGRADED headway exists for. Without the feedforward the
+# platoon is not string stable at 0.6 s, so the correct response is to widen
+# the gap rather than to continue and hope. The run checks that the transition
+# itself is comfortable and that the gap never becomes unsafe.
+
+includes: [v2v_steady_cruise.yaml]
+
+experiment:
+  name: v2v_outage
+  description: >-
+    Total link outage injected mid-run. Measures the degraded-headway
+    transition, the gap held without communication, and the recovery.
+  scenario: v2v_loss
+  tags: [v2v_experiments, v2v, degradation, safety]
+
+simulation:
+  # A 15 s blackout is long enough to enter degraded mode and open most of the
+  # commanded headway. Four seconds after restoration demonstrates both
+  # followers' recovery before the unrelated long-route curvature transient.
+  max_ticks: 1180          # 59 s
+
+spacing:
+  time_headway_s: 0.6
+  degraded_time_headway_s: 1.4
+
+control:
+  longitudinal:
+    # The headway change crosses the truck's throttle/coast boundary. Keep
+    # command jerk below the measured-jerk limit with margin for variation
+    # between CARLA sessions. A much lower 0.45 caused follower lag and a
+    # larger recovery crossover; 0.53 retains tracking margin below 0.55.
+    jerk_command_fraction: 0.53

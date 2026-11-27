@@ -1,0 +1,58 @@
+# Gap control baseline: steady cruise, closed-loop gap and path control.
+#
+#   python scripts/run_gap_control.py --offline
+#
+# The platoon starts AT cruise speed. Starting from rest would spend the first
+# 30 s in an acceleration transient that says nothing about gap regulation and
+# would dominate the KPI window.
+
+includes: [../default.yaml]
+
+experiment:
+  name: gap_control_steady_cruise
+  description: >-
+    Leader holds constant speed; followers regulate the constant-time-headway
+    gap on ground-truth state. Establishes the tracking baseline
+    before sensing, V2V or the CACC feedforward exist.
+  scenario: steady_cruise
+  tags: [gap_control, baseline, ground_truth]
+  # The heavy-truck drivetrain needs roughly 20 s to settle after CARLA's
+  # velocity injection and first gear changes.  Score the equilibrium, not
+  # that repeatable initial-condition transient.
+  kpi_settle_s: 25.0
+
+platoon:
+  size: 3
+  initial_speed_kmh: 80.0
+  # Spawn close to the policy's desired gap at cruise
+  # (8.0 + 0.6 * 22.22 = 21.3 m) so the run measures regulation rather than a
+  # long gap-closing manoeuvre.
+  initial_gap_m: 21.0
+
+leader:
+  profile: constant
+  cruise_speed_kmh: 80.0
+
+simulation:
+  # Town04's motorway reaches a tight bend about 37 s after the selected spawn.
+  # The trucks lose speed there from tyre/turning resistance even though the
+  # leader command is constant.  End this baseline before that physical input
+  # disturbance so it measures steady regulation as named; the step, sine and
+  # emergency scenarios exercise transient response explicitly.
+  max_ticks: 700           # 35 s at 20 Hz; 19 s post-settling KPI window
+
+estimation:
+  # Gap control measures the controller in isolation, on exact state. Sensor experiments
+  # repeats these scenarios with estimator: sensor and reports the difference.
+  estimator: ground_truth
+
+control:
+  longitudinal:
+    controller: pid
+    kff: 0.0               # no V2V in Gap control: the feedforward has no source
+  # The governor is active during development: a mistuned gain must not be
+  # diagnosed from a collision.
+  safety_monitor: ttc
+
+logging:
+  console_level: WARNING

@@ -1,0 +1,40 @@
+# Valid live-CARLA string-stability point on Town04.
+
+includes: [acc_cacc_string_stability.yaml]
+
+experiment:
+  name: acc_cacc_live_string_stability
+  description: >-
+    Live ACC/CACC comparison at an operating point with enough actuator
+    headroom for a valid frequency-response measurement.
+  tags: [acc_cacc, cacc, string_stability, live]
+
+platoon:
+  initial_speed_kmh: 60.0
+  initial_gap_m: 18.0
+  target_cruise_kmh: 60.0
+
+leader:
+  cruise_speed_kmh: 60.0
+  sine_amplitude_kmh: 1.5
+
+simulation:
+  max_ticks: 1800
+
+control:
+  mapper:
+    calibration_path: calibration/carlacola_live.json
+  longitudinal:
+    # A fresh matched campaign found 0.45 marginal between sessions (worst
+    # gain 1.004).  Use the project's validated nominal feedforward gain; it
+    # retains ample actuator headroom while giving a reproducible margin below
+    # the string-stability boundary.
+    kff: 0.55
+    # The transmitted acceleration needs more smoothing on the real truck
+    # drivetrain than in the offline model.  One hertz reduced the live worst
+    # gain without hiding the 0.0667 Hz manoeuvre.
+    kff_filter_hz: 1.0
+    # Live Town04: 0.90 was marginal between sessions (jerk p99 0.98-1.02).
+    # 0.80 retained the tracking benefit and provided measurable margin:
+    # p99=0.94 m/s^3, worst gain=0.950, pedal saturation=0.3%.
+    jerk_command_fraction: 0.80

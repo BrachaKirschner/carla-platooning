@@ -84,15 +84,9 @@ class PurePursuitController:
         if distance < 1e-3:  # pragma: no cover - degenerate
             return self._last_steer
 
-        # Sanity-check the path before following it. A cross-track error of several lane
-        # widths is not a tracking error -- it means the path belongs to a different
-        # lane.
+        # Reject a path match several lane widths away.
         cross_track = getattr(path, "cross_track_error", 0.0)
         if abs(cross_track) > cfg.max_cross_track_m:
-            # Ask the path to re-anchor, then keep steering. The previous behaviour --
-            # stop steering and hold heading -- was a LATCH: refusing to steer
-            # guarantees the error keeps growing, so the condition never clears and the
-            # vehicle diverges permanently.
             if not self._recovering:
                 _log.warning(
                     "cross-track error %.1f m exceeds %.1f m: re-anchoring the "

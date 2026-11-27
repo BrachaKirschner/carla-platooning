@@ -1,7 +1,6 @@
 """Scenario definitions.
 
-Phase 1 provides scripted leader speed profiles; Phase 5 extends this package
-with the full manoeuvre suite."""
+This package provides scripted leader profiles, cut-ins, and lifecycle events."""
 
 from __future__ import annotations
 

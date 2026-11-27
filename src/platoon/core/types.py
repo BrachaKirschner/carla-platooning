@@ -69,12 +69,12 @@ class ControlCommand:
 
     @classmethod
     def clamped(
-        cls,
-        throttle: float = 0.0,
-        brake: float = 0.0,
-        steer: float = 0.0,
-        hand_brake: bool = False,
-        reverse: bool = False,
+            cls,
+            throttle: float = 0.0,
+            brake: float = 0.0,
+            steer: float = 0.0,
+            hand_brake: bool = False,
+            reverse: bool = False,
     ) -> "ControlCommand":
         """Build a command, saturating instead of raising.
 
@@ -116,11 +116,11 @@ class EgoState:
 
     t: float
     position: Vector3
-    heading: float          # yaw, radians, world frame
-    speed: float            # m/s, scalar planar speed
+    heading: float  # yaw, radians, world frame
+    speed: float  # m/s, scalar planar speed
     velocity: Vector3 = (0.0, 0.0, 0.0)
-    accel: float = 0.0      # m/s^2, longitudinal (body-x)
-    yaw_rate: float = 0.0   # rad/s
+    accel: float = 0.0  # m/s^2, longitudinal (body-x)
+    yaw_rate: float = 0.0  # rad/s
     source: int = int(DataSource.NONE)
 
     def __post_init__(self) -> None:
@@ -205,7 +205,7 @@ class RelativeState:
 
         Returns ``inf`` when not closing. This is the conservative,
         widely-reported first-order TTC; the constant-deceleration variant is
-        introduced with the SafetyMonitor in Phase 4.
+        introduced with the SafetyMonitor in ACC/CACC comparison.
         """
         if self.range_rate >= -1e-3:
             return math.inf
@@ -214,7 +214,7 @@ class RelativeState:
 
 @dataclass(frozen=True, slots=True)
 class CommStatus:
-    """Health of the V2V link as seen by one receiver (Phase 3)."""
+    """Health of the V2V link as seen by one receiver (V2V experiments)."""
 
     t: float
     quality: CommQuality = CommQuality.LOST
@@ -251,6 +251,7 @@ class V2VMessage:
     speed: float
     accel: float
     heading: float
+    position_valid: bool = True
     role: PlatoonRole = PlatoonRole.LEADER
     mode: BehaviorMode = BehaviorMode.PLATOON_FOLLOW
     intent: Optional[ControlCommand] = None
@@ -298,12 +299,7 @@ class Decision:
 # Simulation
 @dataclass(frozen=True, slots=True)
 class SimSnapshot:
-    """Result of one world tick.
-
-    ``dt`` is the *server-reported* delta, not the configured one. Phase 0
-    asserts the two agree; a silent divergence would invalidate every
-    time-derived metric (jerk, reaction time, TTC) downstream.
-    """
+    """Result of one world tick using the validated fixed timestep."""
 
     tick: int
     frame: int

@@ -67,7 +67,7 @@ class ConstantTimeHeadwayPolicy:
 class ConstantDistancePolicy:
     """``d_desired = fixed_gap``, independent of speed.
 
-    Retained as the Phase 6 **baseline condition**, not as an operating mode:
+    Retained as the Evaluation **baseline condition**, not as an operating mode:
     it is the string-unstable policy the constant-time-headway result is
     measured against. ``headway`` is 0 by definition, which is what makes the
     controller's error-derivative term reduce to the plain range rate.

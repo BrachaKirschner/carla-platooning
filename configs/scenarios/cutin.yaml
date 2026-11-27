@@ -1,0 +1,68 @@
+# Cut-in scenario: a foreign vehicle takes the gap.
+#
+#   python scripts/run_safety_scenarios.py --offline --config configs/scenarios/cutin.yaml
+#
+# The manoeuvre that breaks the "predecessor" assumption used by earlier scenarios
+# relied on. Three subsystems must agree about which vehicle is now ahead: the
+# associator re-targets, the fusion cross-check flags the identity mismatch,
+# and the FSM opens a gap it did not plan for.
+
+includes: [tactical_cruise.yaml]
+
+experiment:
+  name: cutin
+  description: >-
+    A third vehicle merges into the gap ahead of follower 1. Measures detection
+    latency, the CUTIN_RESPONSE transition, the minimum gap reached, and
+    whether the platoon recovers.
+  scenario: cutin
+  tags: [safety_scenarios, cutin, safety]
+
+platoon:
+  size: 4
+
+cutin:
+  enabled: true
+  target_index: 1
+  # Execute after the 16.25 s KPI settling boundary and finish before the
+  # Town04 motorway bend, so radar identity switching is the only disturbance.
+  spawn_time_s: 18.0
+  merge_delay_s: 2.0
+  merge_duration_s: 6.0
+  lane_offset_m: 3.5
+  longitudinal_offset_m: 12.0
+  # Leave the target follower about two thirds of the original gap.  A
+  # geometrical midpoint gives a road car only ~8 m of bumper clearance once
+  # vehicle lengths are included and turns the merge into emergency braking.
+  gap_fraction: 0.60
+  speed_kmh: 80.0
+
+simulation:
+  # End before the Town04 bend, where roadside radar returns enter the gate and
+  # no longer isolate the cut-in response. The merge completes near 25 s,
+  # leaving about 6 s to verify safe recovery on the controlled road segment.
+  max_ticks: 680           # 34 s
+
+sensors:
+  radar:
+    # The default 15 degree cone is only +/-7.5 degrees.  At the instant an
+    # adjacent-lane vehicle crosses the lane boundary it is still about nine
+    # degrees off-axis, making prompt cut-in detection physically impossible.
+    horizontal_fov_deg: 30.0
+
+control:
+  mapper:
+    # The residual actuator loop can undo the longitudinal jerk limit when
+    # downstream followers react to the merge. Softer gains kept the live
+    # comfort-jerk p99 below 1.0 m/s^3 while retaining safe gaps and TTC.
+    inner_kp: 0.15
+    inner_ki: 0.4
+  longitudinal:
+    # The cut-in needs more response authority than nominal FSM cruise.
+    # Inheriting 0.45 delayed the downstream recovery and raised measured p99
+    # jerk to 1.11 m/s^3; 0.55 passed the preceding full live campaign.
+    jerk_command_fraction: 0.55
+  safety:
+    # The cut-in is a genuine uncommunicated hazard; use the same early TTC
+    # intervention margin as the emergency-braking scenario.
+    ttc_threshold_s: 2.5

@@ -91,7 +91,7 @@ class GroundTruthEstimator:
         return self._predecessor
 
     def set_predecessor(self, predecessor) -> None:
-        """Re-target the estimator, for cut-in re-association in Phase 5."""
+        """Re-target the estimator, for cut-in re-association in Safety scenarios."""
         self._predecessor = predecessor
 
     def reset(self) -> None:

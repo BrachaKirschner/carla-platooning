@@ -1,0 +1,55 @@
+# LiDAR comparison: use LiDAR rather than radar for gap estimation.
+#
+#   python scripts/run_sensor_experiments.py --config configs/scenarios/lidar_steady_cruise.yaml
+#
+# This keeps the controller, route, speed, and spacing policy identical to the
+# radar run. Only the ranging sensor changes, so the two runs form a
+# direct perception comparison.  LiDAR supplies position but no range rate;
+# the estimator derives range rate from consecutive scans and reports that
+# limitation in the experiment results.
+
+includes: [radar_steady_cruise.yaml]
+
+experiment:
+  name: lidar_steady_cruise
+  description: >-
+    LiDAR-driven gap regulation under the same steady-cruise conditions as the
+    radar baseline. Measures association and estimation error against
+    CARLA ground truth.
+  scenario: steady_cruise
+  tags: [sensor_experiments, perception, lidar, ablation]
+
+estimation:
+  estimator: sensor
+  perception_source: lidar
+  # Allow for modest chassis pitch while keeping sloped-road returns out of
+  # the target clusters.  The truck rear face remains well above this gate.
+  lidar_min_height_m: 0.6
+  # Four points reject sparse road slabs. The LiDAR arm is an ablation, so a
+  # missed scan is preferable to feeding a false obstacle into the controller.
+  lidar_min_support: 4
+  # LiDAR has no Doppler velocity.  Range rate is obtained from consecutive
+  # clustered ranges, whose point-cloud variation is much larger than radar's
+  # direct rate noise.  This measured uncertainty prevents the filter from
+  # feeding finite-difference noise into the controller.
+  range_rate_std: 0.40
+
+sensors:
+  radar:
+    enabled: false
+  lidar:
+    enabled: true
+    channels: 32
+    range_m: 100.0
+    points_per_second: 120000
+    rotation_frequency_hz: 20.0
+    upper_fov_deg: 10.0
+    lower_fov_deg: -25.0
+    dropoff_general_rate: 0.10
+    noise_stddev: 0.0
+    sensor_tick_s: 0.0
+    location: [0.0, 0.0, 2.8]
+
+control:
+  longitudinal:
+    jerk_command_fraction: 0.40

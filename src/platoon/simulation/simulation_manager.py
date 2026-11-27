@@ -37,9 +37,9 @@ class SimulationManager:
     """Owns connection, world, vehicles, telemetry and the tick loop."""
 
     def __init__(
-        self,
-        config_manager: ConfigManager,
-        repetition: int = 0,
+            self,
+            config_manager: ConfigManager,
+            repetition: int = 0,
     ) -> None:
         self._config_manager = config_manager
         self._config: RootConfig = config_manager.config
@@ -59,19 +59,19 @@ class SimulationManager:
         self._vehicles: List[Vehicle] = []
         self._setup_complete = False
         self._torn_down = False
+        self._tearing_down = False
         self._interrupted = False
         self._termination = TerminationReason.COMPLETED
         self._error: Optional[str] = None
+        self._cleanup_errors: list[str] = []
         self._previous_sigint: Any = None
+        self._run_start_tick = 0
 
     # setup
     def setup(self) -> "SimulationManager":
-        """Bring the whole stack up, cleaning partial state if setup fails.
-
-        Python does not call ``__exit__`` when ``__enter__`` raises.  Without
-        this wrapper, a failed follower spawn could leave the leader actor and
-        synchronous world settings behind, corrupting the next CARLA run.
-        """
+        """Set up one run and clean partial state if setup fails."""
+        if self._torn_down:
+            raise SimulationError("a SimulationManager cannot be reused after teardown")
         try:
             return self._setup()
         except BaseException as exc:
@@ -90,6 +90,7 @@ class SimulationManager:
 
         self._create_run_context()
         self._install_signal_handler()
+        self._check_setup_interrupted()
 
         cfg = self._config
         _log.info(
@@ -100,8 +101,10 @@ class SimulationManager:
 
         self._connection = CarlaConnection(cfg.carla)
         self._connection.connect()
+        self._check_setup_interrupted()
         world = self._connection.load_world()
         traffic_manager = self._connection.get_traffic_manager()
+        self._check_setup_interrupted()
 
         self._world_manager = WorldManager(
             world=world,
@@ -117,7 +120,7 @@ class SimulationManager:
         # One tick before spawning: the settings change takes effect on the
         # next frame, and spawning into the pre-settings frame produces actors
         # whose first physics step uses the old timestep.
-        self._world_manager.tick()
+        self._setup_tick()
 
         self._registry = ActorRegistry(self._connection.client)
         # How far the leader will travel: the whole point of the forward-lane
@@ -136,17 +139,23 @@ class SimulationManager:
         # is meaningless without one. Passing the clock-aware tick keeps the
         # SimClock's determinism checks covering those steps too.
         self._vehicles = self._factory.spawn_platoon(
-            settle=self._world_manager.tick
+            settle=self._setup_tick
         )
+        spawn_report = self._factory.spawn_geometry_report(self._vehicles)
+        self._check_setup_interrupted()
 
         if cfg.platoon.initial_speed_kmh > 0:
             self._apply_initial_speed()
             self._condition_drivetrains()
         else:
-            self._world_manager.warmup()
-        self._record_setup_metadata()
+            self._world_manager.warmup(
+                check_interrupted=self._check_setup_interrupted
+            )
+        self._record_setup_metadata(spawn_report)
 
         self._setup_complete = True
+        assert self._world_manager is not None
+        self._run_start_tick = self._world_manager.clock.tick
         _log.info(
             "setup complete: %d vehicles, %d actors registered",
             len(self._vehicles), self._registry.count,
@@ -180,7 +189,7 @@ class SimulationManager:
         self._event_logger = EventLogger(self._run.events_path)
 
     def _apply_initial_speed(self) -> None:
-        """Start the platoon at cruise rather than from rest."""
+        """Start the platoon at the configured initial speed."""
         speed_ms = self._config.platoon.initial_speed_kmh / 3.6
         for vehicle in self._vehicles:
             vehicle.set_target_velocity(speed_ms)
@@ -193,6 +202,7 @@ class SimulationManager:
         mappers = [ControlMapper(self._config.control.mapper) for _ in self._vehicles]
         ticks = self._config.simulation.warmup_ticks
         for _ in range(ticks):
+            self._check_setup_interrupted()
             for vehicle, mapper in zip(self._vehicles, mappers):
                 ego = vehicle.get_ground_truth(0.0)
                 desired = self._config.control.longitudinal.speed_kp * (target - ego.speed)
@@ -201,15 +211,65 @@ class SimulationManager:
                     min(self._config.control.longitudinal.max_accel, desired),
                 )
                 vehicle.apply_control(mapper.to_command(desired, 0.0, ego, dt))
-            self._world_manager.tick()
+            self._setup_tick()
+        # Conditioning lets the suspension and drivetrain settle, but the
+        # inverse actuator model is deliberately conservative and the trucks
+        # can shed several metres per second during this phase.  The scenario
+        # contract is an initial *speed*, not merely a velocity request made
+        # one second earlier, so establish it again at the logging boundary.
+        # No world tick follows here: the first agent command and the injected
+        # velocity therefore take effect in the same deterministic frame.
+        self._apply_initial_speed()
         if ticks:
             _log.info(
                 "drivetrain conditioning complete: %d ticks (%.2f s) at %.1f m/s",
                 ticks, ticks * dt, target,
             )
 
-    def _record_setup_metadata(self) -> None:
-        assert self._run is not None and self._factory is not None
+    def _setup_tick(self) -> SimSnapshot:
+        """Advance setup by one frame, stopping promptly after an interrupt."""
+        self._check_setup_interrupted()
+        assert self._world_manager is not None
+        snapshot = self._world_manager.tick()
+        self._check_setup_interrupted()
+        return snapshot
+
+    def prime_sensors(self, suites: Any, ticks: Optional[int] = None) -> None:
+        """Fill newly attached sensor buffers before agents take control.
+
+        CARLA may deliver a partial first radar revolution.  Priming keeps that
+        frame out of the estimator while preserving the configured initial
+        velocity and bumper gaps.  These frames are setup, not experiment
+        duration, so the run counter is re-anchored afterwards.
+        """
+        count = self._config.simulation.warmup_ticks if ticks is None else ticks
+        if count < 1:
+            raise ValueError("sensor priming requires at least one tick")
+        target_speed = self._config.platoon.initial_speed_kmh / 3.6
+        suite_values = list(suites.values())
+        for _ in range(count):
+            if target_speed > 0.0:
+                for vehicle in self._vehicles:
+                    vehicle.set_target_velocity(target_speed)
+            snapshot = self._setup_tick()
+            for suite in suite_values:
+                suite.poll(snapshot.frame)
+                if suite.radar is not None:
+                    suite.radar.observe_convention(
+                        suite.radar_scan(), target_speed
+                    )
+        if target_speed > 0.0:
+            self._apply_initial_speed()
+        assert self._world_manager is not None
+        self._run_start_tick = self._world_manager.clock.tick
+        _log.info("sensor priming complete: %d ticks", count)
+
+    def _check_setup_interrupted(self) -> None:
+        if self._interrupted:
+            raise KeyboardInterrupt
+
+    def _record_setup_metadata(self, spawn_report: dict[str, Any]) -> None:
+        assert self._run is not None
         carla_info = self._connection.version_info() if self._connection else {}
         self._run.update_metadata(
             simulation_backend=carla_info.get("backend", "unknown"),
@@ -221,7 +281,7 @@ class SimulationManager:
                 "effective": self._seeds.effective_seed,
                 "issued": self._seeds.issued(),
             },
-            spawn=self._factory.spawn_geometry_report(self._vehicles),
+            spawn=spawn_report,
             timestep={
                 "fixed_delta_seconds": self._config.simulation.fixed_delta_seconds,
                 "rate_hz": self._config.simulation.rate_hz,
@@ -232,13 +292,12 @@ class SimulationManager:
 
     # signal handling
     def _install_signal_handler(self) -> None:
-        """Turn Ctrl-C into a clean shutdown.
+        """Turn Ctrl-C into a clean shutdown request."""
 
-        Without this, an interrupt unwinds before settings are restored and
-        leaves the server in synchronous mode -- the exact failure the
-        WorldManager exists to prevent.
-        """
         def handler(_signum: int, _frame: Optional[FrameType]) -> None:
+            if self._tearing_down:
+                _log.warning("interrupt received during cleanup; cleanup will continue")
+                return
             if self._interrupted:  # second Ctrl-C: let it through
                 raise KeyboardInterrupt
             self._interrupted = True
@@ -260,29 +319,29 @@ class SimulationManager:
 
     # run loop
     def tick(self) -> SimSnapshot:
-        """Advance one step, publishing simulation time and compute cost."""
+        """Advance one step and report the manager-side tick cost."""
+        if self._torn_down:
+            raise SimulationError("tick() cannot be called after teardown")
         if not self._setup_complete:
             raise SimulationError("setup() must be called before tick()")
         assert self._world_manager is not None
 
         self._profiler.begin_tick()
-        with self._profiler.section("world_tick"):
-            snapshot = self._world_manager.tick()
+        try:
+            with self._profiler.section("world_tick"):
+                snapshot = self._world_manager.tick()
 
-        set_sim_time(snapshot.sim_time, snapshot.tick)
+            set_sim_time(snapshot.sim_time, snapshot.tick)
 
-        if self._config.simulation.spectator_follow and self._vehicles:
-            # Anchor on the MIDDLE vehicle, with fixed framing.
-            #
-            # Anchoring on the leader and widening with the platoon's length
-            # made the camera unusable in exactly the situation worth watching:
-            # when spacing blew out to 120 m the camera shot backwards to
-            # contain it, and the trucks appeared to blink in and out of frame.
-            # A fixed offset from the middle vehicle keeps the view calm, and
-            # if the platoon stretches beyond the frame that is itself the
-            # thing to observe.
-            middle = self._vehicles[len(self._vehicles) // 2]
-            self._world_manager.follow_with_spectator(middle.actor)
+            if self._config.simulation.spectator_follow and self._vehicles:
+                # Frame the full platoon.
+                tail = self._vehicles[-1].actor if len(self._vehicles) > 1 else None
+                self._world_manager.follow_with_spectator(
+                    self._vehicles[0].actor, tail=tail
+                )
+        except BaseException:
+            self._profiler.cancel_tick()
+            raise
 
         compute = self._profiler.end_tick()
         return SimSnapshot(
@@ -296,10 +355,11 @@ class SimulationManager:
 
     def should_continue(self) -> bool:
         """Whether the run loop should perform another tick."""
-        if self._interrupted:
+        if not self._setup_complete or self._torn_down or self._interrupted:
             return False
         assert self._world_manager is not None
-        if self._world_manager.clock.tick >= self._config.simulation.max_ticks:
+        run_ticks = self._world_manager.clock.tick - self._run_start_tick
+        if run_ticks >= self._config.simulation.max_ticks:
             self._termination = TerminationReason.MAX_TICKS
             return False
         return True
@@ -311,63 +371,90 @@ class SimulationManager:
 
     # teardown
     def teardown(self) -> None:
-        """Release everything in strict reverse-dependency order. Idempotent."""
+        """Release run resources. Safe to call more than once."""
         if self._torn_down:
             return
         self._torn_down = True
-        _log.info("tearing down (reason: %s)", self._termination)
+        self._tearing_down = True
+        try:
+            _log.info("tearing down (reason: %s)", self._termination)
 
-        # 1. Telemetry first: it must survive any later failure.
-        for closable in (self._data_logger, self._event_logger):
-            if closable is not None:
+            # Close telemetry before destroying actors.
+            for closable in (self._data_logger, self._event_logger):
+                if closable is None:
+                    continue
                 try:
                     closable.close()
                 except Exception as exc:
-                    _log.error("error closing a telemetry sink: %s", exc)
+                    self._record_cleanup_error("closing a telemetry sink", exc)
 
-        # 2-3. Destroy actors while still synchronous, then tick to execute.
-        if self._registry is not None:
+            # Execute actor destruction before leaving synchronous mode.
+            if self._registry is not None:
+                try:
+                    self._registry.destroy_all()
+                    if self._registry.count:
+                        raise RuntimeError(
+                            f"{self._registry.count} actor(s) remain pending"
+                        )
+                except Exception as exc:
+                    self._record_cleanup_error("destroying actors", exc)
+
+            # Restore the world after actor destruction.
+            if self._world_manager is not None:
+                try:
+                    if not self._world_manager.restore_settings():
+                        detail = self._world_manager.restore_error or "unknown error"
+                        self._record_cleanup_error(
+                            "restoring world settings", RuntimeError(detail)
+                        )
+                except Exception as exc:
+                    self._record_cleanup_error("restoring world settings", exc)
+
+            # Record log closure failures in the final metadata.
             try:
-                destroyed = self._registry.destroy_all()
-                if destroyed and self._world_manager is not None:
-                    # A RAW tick, bypassing the SimClock's determinism check.
-                    self._world_manager.tick_raw()
+                close_log_file()
             except Exception as exc:
-                _log.error("error destroying actors: %s", exc)
+                self._record_cleanup_error("closing the log file", exc)
 
-        # 4. Only now is it safe to leave synchronous mode.
-        if self._world_manager is not None:
-            try:
-                self._world_manager.restore_settings()
-            except Exception as exc:
-                _log.error("error restoring world settings: %s", exc)
+            if self._cleanup_errors and self._error is None:
+                self._error = "cleanup failed: " + "; ".join(self._cleanup_errors)
+                if self._termination is not TerminationReason.USER_INTERRUPT:
+                    self._termination = TerminationReason.ERROR
 
-        self._restore_signal_handler()
+            # Include the cleanup outcome in the metadata.
+            if self._run is not None:
+                try:
+                    self._run.finalise(
+                        reason=self._termination,
+                        error=self._error,
+                        ticks=(
+                            self._world_manager.clock.tick
+                            if self._world_manager else 0
+                        ),
+                        telemetry_rows=(
+                            self._data_logger.row_count if self._data_logger else 0
+                        ),
+                        events=self._event_logger.count if self._event_logger else 0,
+                        determinism_violations=(
+                            self._world_manager.clock.violations
+                            if self._world_manager else 0
+                        ),
+                        profiling=self._profiler.summary(
+                            self._config.simulation.fixed_delta_seconds
+                        ),
+                        cleanup_errors=list(self._cleanup_errors),
+                    )
+                    _log.info("run artefacts written to %s", self._run.run_dir)
+                except Exception as exc:
+                    _log.error("error finalising run metadata: %s", exc)
+        finally:
+            self._restore_signal_handler()
+            self._tearing_down = False
 
-        # 5. Finalise metadata last, so it records the outcome of teardown.
-        if self._run is not None:
-            try:
-                self._run.finalise(
-                    reason=self._termination,
-                    error=self._error,
-                    ticks=self._world_manager.clock.tick if self._world_manager else 0,
-                    telemetry_rows=self._data_logger.row_count if self._data_logger else 0,
-                    events=self._event_logger.count if self._event_logger else 0,
-                    determinism_violations=(
-                        self._world_manager.clock.violations if self._world_manager else 0
-                    ),
-                    profiling=self._profiler.summary(
-                        self._config.simulation.fixed_delta_seconds
-                    ),
-                )
-                _log.info("run artefacts written to %s", self._run.run_dir)
-            except Exception as exc:
-                _log.error("error finalising run metadata: %s", exc)
-
-        # 6. Release the log file LAST, after everything that might want to log
-        #    has finished. Leaving it open makes the run directory
-        #    undeletable on Windows, where an open file cannot be unlinked.
-        close_log_file()
+    def _record_cleanup_error(self, action: str, exc: Exception) -> None:
+        message = f"{action}: {type(exc).__name__}: {exc}"
+        self._cleanup_errors.append(message)
+        _log.error("cleanup error while %s: %s", action, exc)
 
     # context manager
     def __enter__(self) -> "SimulationManager":
@@ -394,12 +481,12 @@ class SimulationManager:
             if self._world_manager is None:
                 return None
             return self._world_manager.world.get_spectator()
-        except Exception:                     # pragma: no cover - viewing aid
+        except Exception:  # pragma: no cover - viewing aid
             return None
 
     @property
     def traffic_manager(self):
-        """The Traffic Manager, for delegating the leader's steering."""
+        """The Traffic Manager configured for this simulation."""
         return (
             self._world_manager.traffic_manager
             if self._world_manager is not None else None

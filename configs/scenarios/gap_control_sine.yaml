@@ -1,0 +1,56 @@
+# Gap control string-stability preview: sinusoidal leader excitation.
+#
+# The spacing-error amplitude is compared between consecutive followers; a
+# ratio below 1 means
+# disturbances decay down the string. With PID and no V2V feedforward at short
+# headway the ratio is expected to EXCEED 1 -- that is the baseline the CACC
+# ACC/CACC result is measured against.
+
+includes: [gap_control_steady_cruise.yaml]
+
+experiment:
+  name: gap_control_sine
+  description: >-
+    Sinusoidal leader speed perturbation. Establishes the sensor-only PID
+    string-stability baseline prior to the CACC comparison.
+  scenario: sine_excitation
+  tags: [gap_control, string_stability, baseline]
+
+platoon:
+  # Two follower positions are sufficient to measure whether the disturbance
+  # grows downstream.  The dedicated ACC/CACC sweep uses five vehicles for
+  # the full string-stability study.
+  size: 3
+
+leader:
+  # The string-stability measurement needs an EXACT velocity trajectory: the
+  # error gain is a ratio of amplitudes at one frequency, so any attenuation or
+  # phase lag in realising the excitation changes the result. The Traffic
+  # Manager tracks a desired speed with its own lag, so this scenario keeps the
+  # project's own longitudinal control for the leader.
+  #
+  # Consequence on real CARLA: with autopilot off the leader also steers
+  # itself, which is the weakest part of the stack (docs/REPORT.md, Sections 2.6 and 7).
+  # Prefer a long straight stretch for this scenario.
+  use_autopilot: false
+  profile: sine
+  cruise_speed_kmh: 80.0
+  # Begin only after the injected-speed/drivetrain transient has settled, so
+  # the measured amplitude belongs to the sinusoidal input.
+  event_time_s: 30.0
+  # This is a small-signal string-stability experiment.  A 1.5 km/h input is
+  # large enough to measure attenuation above CARLA's numerical noise without
+  # pushing the heavy trucks into nonlinear actuator recovery.  Larger
+  # disturbances are covered separately by the leader-step scenario.
+  sine_amplitude_kmh: 1.5
+  sine_period_s: 15.0      # 300 samples per period at 20 Hz
+
+simulation:
+  max_ticks: 1800          # 90 s -> four complete periods after excitation
+
+control:
+  longitudinal:
+    # Reserve measured drivetrain margin at the throttle/brake crossover; the
+    # sine input repeatedly traverses it and otherwise turns a 1.0 m/s^3
+    # command limit into a larger body-acceleration jerk.
+    jerk_command_fraction: 0.65

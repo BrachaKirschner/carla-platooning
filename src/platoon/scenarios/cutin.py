@@ -38,7 +38,7 @@ class CutInScenario:
     """Spawns a vehicle in the adjacent lane and merges it into the gap.
 
     The intruder is driven by an explicit trajectory rather than by CARLA's
-    TrafficManager, for the same reason the leader is (PHASE1 §2.7): a
+    TrafficManager, for the same reason as the leader: a
     reproducible experiment needs the disturbance to be identical in every
     repetition, and the TrafficManager guarantees nothing of the sort.
     """
@@ -80,6 +80,7 @@ class CutInScenario:
         self._start_time: Optional[float] = None
         self._lateral = config.lane_offset_m
         self._merge_start_lateral: Optional[float] = None
+        self._target_ahead: Optional[float] = None
 
     def _adjacent_lane_transform(self, ahead: float, carla: Any) -> Optional[Any]:
         """Return a spawn pose on a real, same-direction adjacent lane."""
@@ -171,7 +172,7 @@ class CutInScenario:
         if not math.isfinite(current_gap) or current_gap <= 0.0:
             current_gap = self._cfg.longitudinal_offset_m
         ahead = (
-            self._follower.extent_x
+            self._follower.front_overhang
             + self._cfg.gap_fraction * current_gap
         )
         transform = self._adjacent_lane_transform(ahead, carla)
@@ -206,11 +207,15 @@ class CutInScenario:
         dy = transform.location.y - follower_tf.location.y
         longitudinal = dx * math.cos(yaw) + dy * math.sin(yaw)
         lateral = -dx * math.sin(yaw) + dy * math.cos(yaw)
+        self._target_ahead = longitudinal
+        self._state.lateral_offset = lateral
         _log.info(
             "cut-in spawn clearance: longitudinal=%.2f m lateral=%.2f m, "
             "centre distance=%.2f m, bumper distance=%.2f m",
             longitudinal, lateral, math.hypot(dx, dy),
-            math.hypot(dx, dy) - self._follower.extent_x - self._vehicle.extent_x,
+            math.hypot(dx, dy)
+            - self._follower.front_overhang
+            - self._vehicle.rear_overhang,
         )
         # Matched to the platoon's speed so the manoeuvre is a merge, not a
         # closing overtake.
@@ -274,22 +279,26 @@ class CutInScenario:
         if self._merge_start_lateral is None:
             self._merge_start_lateral = self._lateral
         self._lateral = self._merge_start_lateral * (1.0 - eased)
-        self._state.lateral_offset = self._lateral
+        actual_lateral = self._drive(target_lateral=self._lateral)
+        self._state.lateral_offset = actual_lateral
         if (
             self._state.entered_lane is None
-            and abs(self._lateral) <= self._cfg.lane_half_width_m
+            and abs(actual_lateral) <= self._cfg.lane_half_width_m
         ):
             self._state.entered_lane = now
             _log.warning("cut-in vehicle has entered the platoon's lane")
-        self._drive(target_lateral=self._lateral)
 
         if fraction >= 1.0 and not self._state.completed:
             self._state.completed = True
             self._state.merge_end = now
             _log.info("cut-in merge complete")
 
-    def _drive(self, target_lateral: float) -> None:
-        """Hold speed and steer towards the target lateral offset."""
+    def _drive(self, target_lateral: float) -> float:
+        """Hold the reserved longitudinal slot and track a lateral offset.
+
+        Returns the measured lateral offset.  Scenario milestones must be
+        based on vehicle motion, never on the command profile.
+        """
         assert self._vehicle is not None
         transform = self._vehicle.actor.get_transform()
 
@@ -297,9 +306,9 @@ class CutInScenario:
         follower_tf = self._follower.actor.get_transform()
         dx = transform.location.x - follower_tf.location.x
         dy = transform.location.y - follower_tf.location.y
-        lateral = -dx * math.sin(math.radians(follower_tf.rotation.yaw)) + dy * math.cos(
-            math.radians(follower_tf.rotation.yaw)
-        )
+        follower_yaw = math.radians(follower_tf.rotation.yaw)
+        longitudinal = dx * math.cos(follower_yaw) + dy * math.sin(follower_yaw)
+        lateral = -dx * math.sin(follower_yaw) + dy * math.cos(follower_yaw)
         # Lateral law: proportional on cross-track error, damped by heading.
         #
         # The sign follows CARLA's left-handed frame: +y is the vehicle's
@@ -321,16 +330,20 @@ class CutInScenario:
         steer = self._cfg.steer_gain * error - self._cfg.heading_gain * heading_error
         steer = max(-0.3, min(0.3, steer))
 
-        # Speed held at the platoon's, so the intruder neither escapes nor
-        # rear-ends the vehicle it merges behind. The demand is an
-        # ACCELERATION, inverted to pedals by the calibrated mapper -- the same
-        # separation the platoon's own controllers use.
-        speed_error = self._cfg.speed_kmh / 3.6 - self._vehicle.speed
+        # Holding an absolute nominal speed is not enough: small plant-model
+        # errors accumulate for several seconds and can move the intruder from
+        # the middle of the gap into a truck before it crosses the lane line.
+        # Regulate its reserved along-track slot relative to the target
+        # follower, with a bounded correction around the follower's speed.
+        slot_error = (self._target_ahead or longitudinal) - longitudinal
+        target_speed = self._follower.speed + max(-2.0, min(2.0, 0.5 * slot_error))
+        speed_error = target_speed - self._vehicle.speed
         desired_accel = max(-3.0, min(1.5, 1.0 * speed_error))
         state = self._vehicle.get_ground_truth(0.0)
         self._vehicle.apply_control(
             self._mapper.to_command(desired_accel, steer, state, 0.05)
         )
+        return lateral
 
     # accessors
     @property

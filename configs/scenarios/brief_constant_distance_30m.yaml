@@ -1,11 +1,11 @@
 # The spacing policy named in the project brief: a fixed 30 m gap.
 #
-#   python scripts/run_phase1.py --config configs/scenarios/brief_constant_distance_30m.yaml
+#   python scripts/run_gap_control.py --config configs/scenarios/brief_constant_distance_30m.yaml
 #
 # Retained as a required experiment and as the control condition against which
 # the constant-time-headway policy is compared. See docs/REPORT.md section 3.1.
 
-includes: [phase1_steady_cruise.yaml]
+includes: [gap_control_steady_cruise.yaml]
 
 experiment:
   name: brief_constant_distance_30m

@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import math
-
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from platoon.config.schema import SimulationConfig
-from platoon.core.exceptions import WorldSetupError
+from platoon.core.exceptions import DeterminismError, WorldSetupError
 from platoon.core.types import SimSnapshot
 from platoon.simulation.carla_api import get_carla
 from platoon.simulation.clock import SimClock
@@ -17,19 +16,18 @@ __all__ = ["WorldManager", "MAX_SPEED_MARGIN_PERCENT", "tm_achievable_speed_kmh"
 
 _log = get_logger(__name__)
 
-#: Most the Traffic Manager's speed margin may be pushed below zero, percent. The margin
-#: is expressed relative to the road limit, and a NEGATIVE value authorises exceeding
-#: it.
+#: Per-vehicle Traffic Manager margin assumed when ranking candidate spawn roads.
+#: This does not set the global Traffic Manager margin below.
 MAX_SPEED_MARGIN_PERCENT = -60.0
 
 
 def tm_achievable_speed_kmh(road_limit_kmh: float) -> float:
-    """Fastest the Traffic Manager can drive on a road posted at this limit."""
+    """Speed allowed by the spawn-road Traffic Manager margin assumption."""
     return road_limit_kmh * (1.0 - MAX_SPEED_MARGIN_PERCENT / 100.0)
 
 
 class WorldManager:
-    """Applies and restores world settings; owns the tick loop."""
+    """Owns world settings and the simulation clock for one run."""
 
     def __init__(
         self,
@@ -44,11 +42,16 @@ class WorldManager:
         self._traffic_manager = traffic_manager
         self._traffic_manager_seed = traffic_manager_seed
         self._cruise_speed_kmh = float(cruise_speed_kmh)
-        #: Smoothed spectator pose, so the camera chases rather than teleports.
+        # Last spectator target, used to smooth camera motion.
         self._spectator_pose = None
 
         self._original_settings: Optional[Any] = None
+        self._original_weather: Optional[Any] = None
         self._settings_applied = False
+        self._setup_complete = False
+        self._cleanup_pending = False
+        self._used = False
+        self._restore_error: Optional[str] = None
         self._clock = SimClock(
             fixed_delta_seconds=config.fixed_delta_seconds,
             strict=config.strict_timestep_check,
@@ -59,13 +62,17 @@ class WorldManager:
     # setup
     def apply_settings(self) -> None:
         """Enable synchronous mode with a fixed timestep. Idempotent."""
-        if self._settings_applied:
+        if self._setup_complete:
             return
+        if self._used:
+            raise WorldSetupError("a WorldManager cannot be reused after setup has started")
+        self._used = True
         try:
             self._original_settings = self._world.get_settings()
+            self._original_weather = self._world.get_weather()
             settings = self._world.get_settings()
         except Exception as exc:
-            raise WorldSetupError(f"could not read world settings: {exc}") from exc
+            raise WorldSetupError(f"could not read the current world state: {exc}") from exc
 
         cfg = self._config
         settings.synchronous_mode = True
@@ -86,38 +93,44 @@ class WorldManager:
             else:  # pragma: no cover - version dependent
                 _log.debug("world settings lack %r on this CARLA build", attr)
 
-        try:
-            self._world.apply_settings(settings)
-        except Exception as exc:
-            raise WorldSetupError(f"could not apply world settings: {exc}") from exc
-
+        # Mark restoration as necessary before the RPC. A timed-out apply may
+        # still have changed the server.
         self._settings_applied = True
-        _log.info(
-            "synchronous mode enabled: dt=%.4f s (%.1f Hz), substepping=%s "
-            "(%d x %.4f s), rendering=%s",
-            cfg.fixed_delta_seconds, cfg.rate_hz, cfg.substepping,
-            cfg.max_substeps, cfg.max_substep_delta_time,
-            "off" if cfg.no_rendering_mode else "on",
-        )
+        self._cleanup_pending = True
+        try:
+            try:
+                self._world.apply_settings(settings)
+            except Exception as exc:
+                raise WorldSetupError(f"could not apply world settings: {exc}") from exc
 
-        self._configure_traffic_manager()
-        self.set_weather(cfg.weather_preset)
+            _log.info(
+                "synchronous mode enabled: dt=%.4f s (%.1f Hz), substepping=%s "
+                "(%d x %.4f s), rendering=%s",
+                cfg.fixed_delta_seconds, cfg.rate_hz, cfg.substepping,
+                cfg.max_substeps, cfg.max_substep_delta_time,
+                "off" if cfg.no_rendering_mode else "on",
+            )
+
+            self._configure_traffic_manager()
+            self.set_weather(cfg.weather_preset)
+            self._setup_complete = True
+        except BaseException:
+            # __exit__ is not called when __enter__ fails, so setup must undo
+            # its own partial changes.
+            self.restore_settings()
+            raise
 
     @property
     def traffic_manager(self) -> Optional[Any]:
-        """The Traffic Manager, used to impose the leader's desired speed."""
+        """The Traffic Manager configured for synchronous operation."""
         return self._traffic_manager
 
-    #: Slowest road limit the platoon is expected to encounter, km/h. The
-    #: global margin is sized so the configured cruise speed is reachable here;
-    #: on faster sections the per-vehicle desired speed remains the binding
-    #: constraint.
+    #: Slowest road limit used when calculating the global Traffic Manager
+    #: margin. The project leader uses its own controller, not this margin.
     _ASSUMED_MIN_ROAD_LIMIT_KMH = 50.0
 
-    #: Hard bound on the global margin. The margin is a percentage of whatever the road
-    #: limit happens to be, so a value sized for a slow section authorises a dangerous
-    #: speed on a fast one: -60%, chosen so an 80 km/h target is reachable on a 50 km/h
-    #: road, permits 144 km/h on a 90 km/h road.
+    #: Separate from the -60% spawn-road assumption above. The global setting
+    #: is capped more conservatively because it affects every TM-controlled actor.
     _MAX_GLOBAL_MARGIN_PERCENT = -25.0
 
     def _global_speed_margin_percent(self) -> float:
@@ -132,28 +145,21 @@ class WorldManager:
         """Configure the Traffic Manager for a highway platoon."""
         manager = self._traffic_manager
         if manager is not None:
-            for description, call in (
-                # Negative = ABOVE the road limit. ONLY enough to stop the Traffic
-                # Manager's default (which holds vehicles ~30% BELOW the limit) from
-                # capping the platoon's 80 km/h target.
-                ("allow the configured cruise speed above the road limit",
-                 lambda: manager.global_percentage_speed_difference(
-                     self._global_speed_margin_percent())),
-            ):
-                try:
-                    call()
-                except Exception as exc:      # pragma: no cover - build specific
-                    _log.debug("could not %s: %s", description, exc)
+            try:
+                # CARLA exposes no getter for the previous global margin. The
+                # same bounded value is applied at the start of every run.
+                manager.global_percentage_speed_difference(
+                    self._global_speed_margin_percent()
+                )
+            except Exception as exc:  # pragma: no cover - build specific
+                _log.debug("could not set the global speed margin: %s", exc)
 
         self._configure_traffic_manager_seed()
 
     def _configure_traffic_manager_seed(self) -> None:
         """Put the TrafficManager into synchronous, seeded mode.
 
-        Determinism in CARLA requires all three of: synchronous mode, a fixed
-        timestep, and a TrafficManager random seed. Omitting the seed makes
-        ambient traffic diverge between otherwise identical runs, which would
-        silently break the cut-in and traffic-impact experiments.
+        The seed keeps Traffic Manager behavior repeatable when it is used.
         """
         if self._traffic_manager is None:
             return
@@ -192,18 +198,12 @@ class WorldManager:
 
     # ticking
     def tick_raw(self) -> int:
-        """Advance the server one frame WITHOUT the determinism check.
-
-        For teardown only. Actor destruction consumes a server frame, so a
-        checked tick across it reports a false frame discontinuity. Every other
-        caller must use :meth:`tick`, which is what makes the determinism
-        guarantee meaningful.
-        """
+        """Advance one teardown frame without updating the simulation clock."""
         return int(self._world.tick())
 
     def tick(self) -> SimSnapshot:
         """Advance the world one fixed step and validate determinism."""
-        if not self._settings_applied:
+        if not self._setup_complete:
             raise WorldSetupError("apply_settings() must be called before tick()")
         try:
             frame = self._world.tick()
@@ -213,20 +213,37 @@ class WorldManager:
                 f"carla.timeout_s; the server may also have stopped."
             ) from exc
 
-        snapshot = self._world.get_snapshot()
-        timestamp = snapshot.timestamp
-        server_delta = getattr(timestamp, "delta_seconds", None)
+        try:
+            snapshot = self._world.get_snapshot()
+            snapshot_frame = int(snapshot.frame)
+            timestamp = snapshot.timestamp
+            server_delta = getattr(timestamp, "delta_seconds", None)
+        except Exception as exc:
+            raise WorldSetupError(f"could not read the world snapshot: {exc}") from exc
+
+        if snapshot_frame != int(frame):
+            raise DeterminismError(
+                f"world.tick() returned frame {frame}, but the snapshot is frame "
+                f"{snapshot_frame}. Another client may be ticking the server."
+            )
 
         return self._clock.advance(
-            frame=int(frame),
+            frame=snapshot_frame,
             elapsed_seconds=float(timestamp.elapsed_seconds),
-            # The first tick's delta reflects the pre-settings state, so it is
-            # exempt from the determinism check rather than being a false alarm.
-            server_delta=float(server_delta) if (server_delta and self._clock.tick > 0) else None,
+            # CARLA may report the old delta on the first post-settings frame.
+            server_delta=(
+                float(server_delta)
+                if server_delta is not None and self._clock.tick > 0
+                else None
+            ),
             platform_time=float(getattr(timestamp, "platform_timestamp", 0.0)),
         )
 
-    def warmup(self, ticks: Optional[int] = None) -> int:
+    def warmup(
+        self,
+        ticks: Optional[int] = None,
+        check_interrupted: Optional[Callable[[], None]] = None,
+    ) -> int:
         """Tick without logging so physics and sensors settle.
 
         Vehicles spawn slightly above the road and drop onto their suspension;
@@ -234,39 +251,50 @@ class WorldManager:
         spike at t=0 of every single run.
         """
         count = self._config.warmup_ticks if ticks is None else ticks
+        if count < 0:
+            raise ValueError("warm-up ticks must be non-negative")
         for _ in range(count):
+            if check_interrupted is not None:
+                check_interrupted()
             self.tick()
+            if check_interrupted is not None:
+                check_interrupted()
         if count:
             _log.info("warm-up complete: %d ticks (%.2f s)", count, count * self._clock.dt)
         return count
 
     # spectator
     def follow_with_spectator(
-        self, actor: Any, height: float = 18.0, back: float = 42.0,
-        pitch: float = -14.0, tail: Any = None,
+        self, actor: Any, height: float = 20.0, back: float = 55.0,
+        pitch: float = -18.0, tail: Any = None,
     ) -> None:
-        """Place the spectator camera behind the platoon, for observation."""
+        """Follow the platoon with the spectator camera."""
         carla = get_carla()
         try:
             transform = actor.get_transform()
             forward = transform.get_forward_vector()
-            # Anchor on the midpoint of the platoon when the tail is known, and
-            # pull back far enough to keep the whole group in shot.
-            # Fixed framing. Scaling the offset with the platoon's length made
-            # the camera lurch whenever spacing changed, which is the very
-            # thing one wants to watch steadily.
+            forward_x, forward_y = forward.x, forward.y
+            camera_yaw = transform.rotation.yaw
             anchor = transform.location
+            if tail is not None:
+                tail_location = tail.get_transform().location
+                anchor = carla.Location(
+                    x=(anchor.x + tail_location.x) / 2.0,
+                    y=(anchor.y + tail_location.y) / 2.0,
+                    z=(anchor.z + tail_location.z) / 2.0,
+                )
+                dx = transform.location.x - tail_location.x
+                dy = transform.location.y - tail_location.y
+                length = math.hypot(dx, dy)
+                if length > 1.0:
+                    forward_x, forward_y = dx / length, dy / length
+                    camera_yaw = math.degrees(math.atan2(dy, dx))
             target = (
-                anchor.x - back * forward.x,
-                anchor.y - back * forward.y,
+                anchor.x - back * forward_x,
+                anchor.y - back * forward_y,
                 anchor.z + height,
             )
-            # Exponential smoothing, updated every tick.
-            #
-            # The camera previously teleported to a new pose every few ticks,
-            # which at 22 m/s is a jump of tens of metres -- the trucks appeared
-            # to blink in and out of frame. Smoothing turns that into a chase
-            # camera. It is cosmetic and touches nothing the simulation reads.
+            # Smooth camera motion between ticks.
             if self._spectator_pose is None:
                 self._spectator_pose = target
             else:
@@ -280,27 +308,34 @@ class WorldManager:
                 y=self._spectator_pose[1],
                 z=self._spectator_pose[2],
             )
-            rotation = carla.Rotation(pitch=pitch, yaw=transform.rotation.yaw, roll=0.0)
+            rotation = carla.Rotation(pitch=pitch, yaw=camera_yaw, roll=0.0)
             self._world.get_spectator().set_transform(carla.Transform(location, rotation))
         except Exception as exc:  # pragma: no cover - cosmetic only
             _log.debug("could not move the spectator: %s", exc)
 
     # teardown
-    def restore_settings(self) -> None:
-        """Restore the world to its pre-run settings. Idempotent, never raises.
+    def restore_settings(self) -> bool:
+        """Restore weather, world settings, and Traffic Manager sync mode."""
+        if not self._cleanup_pending:
+            return True
+        self._setup_complete = False
+        self._restore_error = None
+        errors = []
 
-        Failing to do this leaves the server hanging on the next client, so it
-        is treated as mandatory cleanup rather than best-effort tidying.
-        """
-        if not self._settings_applied:
-            return
+        if self._traffic_manager is not None:
+            try:
+                # CARLA has no mode getter, so reset TM to asynchronous mode.
+                self._traffic_manager.set_synchronous_mode(False)
+            except Exception as exc:  # pragma: no cover - build specific
+                errors.append(f"Traffic Manager: {type(exc).__name__}: {exc}")
+
+        if self._original_weather is not None:
+            try:
+                self._world.set_weather(self._original_weather)
+            except Exception as exc:
+                errors.append(f"weather: {type(exc).__name__}: {exc}")
+
         try:
-            if self._traffic_manager is not None:
-                try:
-                    self._traffic_manager.set_synchronous_mode(False)
-                except Exception as exc:  # pragma: no cover
-                    _log.debug("could not reset the traffic manager: %s", exc)
-
             if self._original_settings is not None:
                 self._world.apply_settings(self._original_settings)
             else:  # pragma: no cover - defensive
@@ -308,21 +343,37 @@ class WorldManager:
                 settings.synchronous_mode = False
                 settings.fixed_delta_seconds = None
                 self._world.apply_settings(settings)
-            _log.info("world settings restored (synchronous mode disabled)")
         except Exception as exc:
-            _log.error(
-                "could not restore world settings (%s). The server may be left "
-                "in synchronous mode; restart it if later clients hang.", exc,
-            )
-        finally:
+            errors.append(f"world settings: {type(exc).__name__}: {exc}")
+        else:
             self._settings_applied = False
+            mode = getattr(self._original_settings, "synchronous_mode", False)
+            _log.info(
+                "world settings restored (synchronous mode %s)",
+                "enabled" if mode else "disabled",
+            )
+
+        if errors:
+            self._restore_error = "; ".join(errors)
+            _log.error(
+                "cleanup did not fully restore the CARLA world (%s). Restart "
+                "the server if later clients hang.", self._restore_error,
+            )
+            return False
+
+        self._cleanup_pending = False
+        return True
 
     def __enter__(self) -> "WorldManager":
         self.apply_settings()
         return self
 
-    def __exit__(self, *exc_info: object) -> None:
-        self.restore_settings()
+    def __exit__(self, exc_type: object, _exc: object, _tb: object) -> None:
+        restored = self.restore_settings()
+        if not restored and exc_type is None:
+            raise WorldSetupError(
+                f"could not restore the CARLA world: {self._restore_error}"
+            )
 
     # accessors
     @property
@@ -336,3 +387,7 @@ class WorldManager:
     @property
     def settings_applied(self) -> bool:
         return self._settings_applied
+
+    @property
+    def restore_error(self) -> Optional[str]:
+        return self._restore_error

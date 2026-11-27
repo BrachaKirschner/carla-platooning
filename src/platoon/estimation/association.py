@@ -15,7 +15,7 @@ def _inverse_normal_cdf(p: float) -> float:
     """Inverse standard normal CDF (Acklam's rational approximation).
 
     Implemented locally rather than pulling in scipy: the estimation stack must
-    import with numpy and pyyaml alone, matching the Phase 0 dependency rule.
+    import with numpy and pyyaml alone, matching the CARLA setup dependency rule.
     Absolute error is below 1.15e-9 across the full range.
     """
     if not 0.0 < p < 1.0:
@@ -52,16 +52,19 @@ _log = get_logger(__name__)
 
 
 def _lane_offset_at(longitudinal: float, speed: float, yaw_rate: float) -> float:
-    """Predicted lateral offset of the lane centre at a given distance ahead."""
+    """Predicted lane-centre offset at a sensor-frame x coordinate."""
     if abs(yaw_rate) < 1e-4 or speed < 0.5:
         return 0.0
     radius = speed / yaw_rate
     if abs(radius) < 1e-3:  # pragma: no cover - degenerate
         return 0.0
-    angle = longitudinal / radius
-    # Clamp: beyond a quarter turn the arc model stops describing a lane.
-    angle = max(-math.pi / 2, min(math.pi / 2, angle))
-    return radius * (1.0 - math.cos(angle))
+    # ``longitudinal`` is the sensor-frame x coordinate, not arc length.
+    # For a circular lane x=R*sin(theta), y=R*(1-cos(theta)).  Treating x as
+    # R*theta under-predicts the lateral offset on Town04's tight bend and can
+    # gate the predecessor out of a LiDAR scan entirely.
+    ratio = max(-1.0, min(1.0, longitudinal / radius))
+    cosine = math.sqrt(max(0.0, 1.0 - ratio * ratio))
+    return radius * (1.0 - cosine)
 
 
 def _min_order_statistic_offset(n: int) -> float:
@@ -247,19 +250,19 @@ class RadarTargetAssociator:
         for cluster in clusters:
             if len(cluster) < self._min_support:
                 continue
-            # The nearest point of the vehicle is what bumper-to-bumper
-            # spacing is defined on, so range is the minimum over the cluster,
-            # not its centroid.
-            nearest = min(cluster, key=lambda item: item[0].longitudinal_range)
-            # Debias the minimum. Without this the gap is systematically
-            # underestimated by ~1.16*sigma (9 cm at sigma=0.08 m, N=5), every
-            # tick, in the direction that makes the platoon close up.
-            offset = self._range_noise_std * self._min_order_statistic_offset(
-                len(cluster)
-            )
+            # Spacing is measured along the lane centre.  The minimum return
+            # comes from the inside rear corner on a bend and can be almost a
+            # metre nearer than the centre-line bumper clearance.  Use the
+            # central quarter of the rear-face returns instead; a median is
+            # also naturally robust to depth noise and needs no minimum-order
+            # bias correction.
+            centre_count = max(1, math.ceil(len(cluster) / 4.0))
+            central = sorted(cluster, key=lambda item: abs(item[3]))[:centre_count]
             targets.append(
                 RadarTarget(
-                    longitudinal=nearest[0].longitudinal_range - offset,
+                    longitudinal=_median([
+                        item[0].longitudinal_range for item in central
+                    ]),
                     lateral=_median([item[0].lateral_offset for item in cluster]),
                     range_rate=_median([item[1] for item in cluster]),
                     absolute_speed=_median([item[2] for item in cluster]),
@@ -311,6 +314,11 @@ class RadarTargetAssociator:
         self._associations = 0
         self._misses = 0
 
+    def discard_candidate(self) -> None:
+        """Forget an unconfirmed cluster without erasing run statistics."""
+        self._previous = None
+        self._dropouts = 0
+
     @property
     def association_rate(self) -> float:
         """Fraction of calls that produced a target."""
@@ -339,8 +347,20 @@ def _lane_offset_vectorized(longitudinal: np.ndarray, speed: float, yaw_rate: fl
     radius = speed / yaw_rate
     if abs(radius) < 1e-3:  # pragma: no cover - degenerate
         return np.zeros_like(longitudinal)
-    angle = np.clip(longitudinal / radius, -math.pi / 2, math.pi / 2)
-    return radius * (1.0 - np.cos(angle))
+    ratio = np.clip(longitudinal / radius, -1.0, 1.0)
+    cosine = np.sqrt(np.maximum(0.0, 1.0 - ratio * ratio))
+    return radius * (1.0 - cosine)
+
+
+def _along_track_from_x(longitudinal: float, speed: float, yaw_rate: float) -> float:
+    """Convert sensor-frame x to circular-arc distance along the lane."""
+    if abs(yaw_rate) < 1e-4 or speed < 0.5:
+        return longitudinal
+    radius = speed / yaw_rate
+    if abs(radius) < 1e-3:  # pragma: no cover - degenerate
+        return longitudinal
+    ratio = max(-1.0, min(1.0, longitudinal / radius))
+    return radius * math.asin(ratio)
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,7 +467,11 @@ class LidarTargetAssociator:
 
                 if after_gating:
                     clusters = self._cluster(
-                        xs[gate_mask], ys[gate_mask], lane_offset[gate_mask]
+                        xs[gate_mask],
+                        ys[gate_mask],
+                        lane_offset[gate_mask],
+                        ego_speed,
+                        yaw_rate,
                     )
                     target, continued = self._select(clusters, dt)
 
@@ -474,12 +498,20 @@ class LidarTargetAssociator:
 
     # internals
     def _cluster(
-        self, xs: np.ndarray, ys: np.ndarray, offsets: np.ndarray
+        self,
+        xs: np.ndarray,
+        ys: np.ndarray,
+        offsets: np.ndarray,
+        ego_speed: float,
+        yaw_rate: float,
     ) -> List[LidarTarget]:
         """Group points into targets by proximity in the body frame.
 
-        Same along-track sort-then-scan as the radar associator: returns from
-        one vehicle are contiguous in range, so one forward pass suffices.
+        Points are divided into bounded-depth slabs.  Comparing only with the
+        previous point causes single-linkage chaining in a dense cloud: road
+        furniture separated by small increments can join the predecessor to
+        objects tens of metres away.  Bounding each group's longitudinal
+        extent prevents that failure without an expensive all-pairs DBSCAN.
         """
         if xs.size == 0:
             return []
@@ -488,28 +520,30 @@ class LidarTargetAssociator:
         xs, ys, offsets = xs[order], ys[order], offsets[order]
 
         groups: List[List[int]] = [[0]]
+        group_start_x = float(xs[0])
         for i in range(1, xs.size):
             j = groups[-1][-1]
             separation = math.hypot(float(xs[i] - xs[j]), float(ys[i] - ys[j]))
-            if separation <= self._cluster_radius:
+            bounded_depth = float(xs[i]) - group_start_x <= self._cluster_radius
+            if bounded_depth and separation <= self._cluster_radius:
                 groups[-1].append(i)
             else:
                 groups.append([i])
+                group_start_x = float(xs[i])
 
         targets: List[LidarTarget] = []
         for idx in groups:
             if len(idx) < self._min_support:
                 continue
             cx, cy, coff = xs[idx], ys[idx], offsets[idx]
-            # The nearest point of the cluster is what bumper-to-bumper
-            # spacing is defined on, debiased the same way as radar: taking a
-            # minimum over noisy measurements is a biased estimator of the
-            # true range, by an amount Blom's approximation gives directly.
-            nearest = float(np.min(cx))
-            offset = self._range_noise_std * _min_order_statistic_offset(len(idx))
+            centre_count = max(1, math.ceil(len(idx) / 4.0))
+            central_order = np.argsort(np.abs(coff))[:centre_count]
+            centre_x = float(np.median(cx[central_order]))
             targets.append(
                 LidarTarget(
-                    longitudinal=nearest - offset,
+                    longitudinal=_along_track_from_x(
+                        centre_x, ego_speed, yaw_rate
+                    ),
                     lateral=float(np.median(cy)),
                     support=len(idx),
                     lane_offset=float(np.median(coff)),
@@ -528,10 +562,6 @@ class LidarTargetAssociator:
 
         if self._previous is not None:
             predicted = self._previous.longitudinal
-
-            if nearest.longitudinal < predicted - self._gate_radius:
-                return nearest, False
-
             best, best_distance = None, float("inf")
             for cluster in clusters:
                 distance = math.hypot(
@@ -543,6 +573,14 @@ class LidarTargetAssociator:
             if best is not None and best_distance <= self._gate_radius:
                 return best, True
 
+            # Do not abandon a valid predecessor track merely because a
+            # nearer in-lane cluster appeared.  Dense LiDAR clouds can leave
+            # short road or guard-rail slabs after the height filter; choosing
+            # those before checking track continuity caused an intermittent
+            # 20 m -> 8 m range jump and an unnecessary emergency stop.  A
+            # genuinely new target is acquired below only when the old track
+            # has no geometrically plausible continuation.
+
         return nearest, False
 
     # lifecycle
@@ -551,6 +589,11 @@ class LidarTargetAssociator:
         self._dropouts = 0
         self._associations = 0
         self._misses = 0
+
+    def discard_candidate(self) -> None:
+        """Forget an unconfirmed cluster without erasing run statistics."""
+        self._previous = None
+        self._dropouts = 0
 
     @property
     def association_rate(self) -> float:

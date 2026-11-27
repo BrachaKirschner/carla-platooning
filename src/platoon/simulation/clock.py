@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 from platoon.core.exceptions import DeterminismError
@@ -14,7 +15,11 @@ _log = get_logger(__name__)
 
 
 class SimClock:
-    """Tracks tick count, simulation time and frame continuity."""
+    """Tracks accepted ticks, nominal simulation time, and frame continuity.
+
+    Lenient violations still advance nominal time by the configured timestep.
+    When ``strict_frames`` is omitted, it follows ``strict``.
+    """
 
     def __init__(
         self,
@@ -23,8 +28,10 @@ class SimClock:
         tolerance: float = 1e-6,
         strict_frames: Optional[bool] = None,
     ) -> None:
-        if fixed_delta_seconds <= 0:
-            raise ValueError("fixed_delta_seconds must be positive")
+        if not math.isfinite(fixed_delta_seconds) or fixed_delta_seconds <= 0:
+            raise ValueError("fixed_delta_seconds must be finite and positive")
+        if not math.isfinite(tolerance) or tolerance < 0:
+            raise ValueError("tolerance must be finite and non-negative")
         self._dt = fixed_delta_seconds
         self._strict = strict
         self._strict_frames = strict if strict_frames is None else strict_frames
@@ -33,7 +40,7 @@ class SimClock:
         self._tick = 0
         self._sim_time = 0.0
         self._last_frame: Optional[int] = None
-        self._first_elapsed: Optional[float] = None
+        self._platform_time = 0.0
         self._violations = 0
 
     # advancing
@@ -48,24 +55,21 @@ class SimClock:
 
         Args:
             frame: Server frame number from the world snapshot.
-            elapsed_seconds: Server-reported elapsed simulation time.
-            server_delta: Server-reported delta for this frame. ``None`` when
-                unavailable (the first tick after settings are applied).
+            elapsed_seconds: Server elapsed time. Nominal run time is based on
+                the accepted tick count instead.
+            server_delta: Server-reported delta for this frame. ``None`` skips
+                validation when unavailable or on the first post-settings tick.
             platform_time: Server-side wall-clock stamp, for reference.
         """
         self._check_frame_continuity(frame)
         self._check_timestep(server_delta)
 
         self._tick += 1
-        # Simulation time is derived from the tick count, not accumulated from
-        # the server's float deltas: accumulation drifts over tens of thousands
-        # of ticks, and an exact tick*dt makes every log row's time reproducible
-        # to the bit.
+        # Use nominal time so lenient timestep violations do not distort the run clock.
         self._sim_time = self._tick * self._dt
 
-        if self._first_elapsed is None:
-            self._first_elapsed = elapsed_seconds
         self._last_frame = frame
+        self._platform_time = platform_time
 
         return SimSnapshot(
             tick=self._tick,
@@ -76,37 +80,48 @@ class SimClock:
         )
 
     def _check_frame_continuity(self, frame: int) -> None:
-        """Detect skipped frames, which indicate a competing tick source."""
+        """Check that server frames advance consecutively."""
         if self._last_frame is None:
             return
         delta = frame - self._last_frame
         if delta == 1:
             return
+        if delta == 0:
+            detail = f"duplicate frame {frame}"
+        elif delta < 0:
+            detail = f"frame moved backwards from {self._last_frame} to {frame}"
+        else:
+            detail = f"skipped {delta - 1} frame(s)"
         message = (
-            f"frame discontinuity at tick {self._tick}: expected frame "
-            f"{self._last_frame + 1}, got {frame} (skipped {delta - 1}). "
-            "Another client is probably ticking the same server, or the RPC "
-            "timeout was exceeded."
+            f"frame discontinuity on attempted tick {self._tick + 1}: expected "
+            f"frame {self._last_frame + 1}, got {frame} ({detail}). Another "
+            "client may be ticking the server."
         )
-        self._violations += 1
-        if self._strict_frames:
-            raise DeterminismError(message)
-        _log.warning(message)
+        self._report_violation(message, strict=self._strict_frames)
 
     def _check_timestep(self, server_delta: Optional[float]) -> None:
-        """Verify the server advanced by exactly the configured timestep."""
+        """Check the reported timestep against the configured tolerance."""
         if server_delta is None:
+            return
+        if not math.isfinite(server_delta):
+            self._report_violation(
+                f"timestep divergence on attempted tick {self._tick + 1}: "
+                f"server delta must be finite, got {server_delta!r}",
+                strict=self._strict,
+            )
             return
         error = abs(server_delta - self._dt)
         if error <= self._tolerance:
             return
         message = (
-            f"timestep divergence at tick {self._tick}: configured dt={self._dt}, "
-            f"server reported {server_delta} (error {error:.3e}). Every "
-            "time-derived metric would be invalid."
+            f"timestep divergence on attempted tick {self._tick + 1}: configured "
+            f"dt={self._dt}, server reported {server_delta} (error {error:.3e})"
         )
+        self._report_violation(message, strict=self._strict)
+
+    def _report_violation(self, message: str, *, strict: bool) -> None:
         self._violations += 1
-        if self._strict:
+        if strict:
             raise DeterminismError(message)
         _log.warning(message)
 
@@ -133,7 +148,7 @@ class SimClock:
 
     @property
     def violations(self) -> int:
-        """Determinism violations observed (non-zero only in lenient mode)."""
+        """Number of determinism violations observed, including rejected ticks."""
         return self._violations
 
     def snapshot(self) -> SimSnapshot:
@@ -143,13 +158,15 @@ class SimClock:
             frame=self._last_frame or 0,
             sim_time=self._sim_time,
             dt=self._dt,
+            platform_time=self._platform_time,
         )
 
     def reset(self) -> None:
+        """Reset the clock and violation count."""
         self._tick = 0
         self._sim_time = 0.0
         self._last_frame = None
-        self._first_elapsed = None
+        self._platform_time = 0.0
         self._violations = 0
 
     def __repr__(self) -> str:  # pragma: no cover - diagnostic

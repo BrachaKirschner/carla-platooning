@@ -15,19 +15,19 @@ import numpy as np
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT / "src"))
 
-from platoon.config.manager import ConfigManager                     # noqa: E402
-from platoon.control.lateral import PurePursuitController            # noqa: E402
-from platoon.control.mapper import LongitudinalModel                 # noqa: E402
-from platoon.control.path import LaneCentrePath                      # noqa: E402
-from platoon.core.exceptions import PlatoonError                     # noqa: E402
-from platoon.core.types import ControlCommand                        # noqa: E402
+from platoon.config.manager import ConfigManager  # noqa: E402
+from platoon.control.lateral import PurePursuitController  # noqa: E402
+from platoon.control.mapper import LongitudinalModel  # noqa: E402
+from platoon.control.path import LaneCentrePath  # noqa: E402
+from platoon.core.exceptions import PlatoonError  # noqa: E402
+from platoon.core.types import ControlCommand  # noqa: E402
 from platoon.simulation.simulation_manager import SimulationManager  # noqa: E402
 
 GREEN, RED, YELLOW, BOLD, DIM, RESET = (
     "\033[32m", "\033[31m", "\033[33m", "\033[1m", "\033[2m", "\033[0m"
 )
 
-Sample = Tuple[float, float, float, float]   # (speed, accel, throttle, brake)
+Sample = Tuple[float, float, float, float]  # (speed, accel, throttle, brake)
 
 
 def _offline_context():
@@ -71,8 +71,8 @@ def _collect(sim, throttle: float, brake: float, ticks: int,
         snapshot = sim.tick()
         state = vehicle.get_ground_truth(snapshot.sim_time)
         on_route = (
-            lateral.diagnostics.path_available
-            and abs(lateral.diagnostics.cross_track_error) <= 1.5
+                lateral.diagnostics.path_available
+                and abs(lateral.diagnostics.cross_track_error) <= 1.5
         )
         # Reject collision/gear impulses from the model fit while retaining
         # genuine low-speed brake nonlinearity for the brake-specific fitter.
@@ -90,7 +90,7 @@ def _collect(sim, throttle: float, brake: float, ticks: int,
 
 
 def _bin_by_speed(
-    speeds: np.ndarray, values: np.ndarray, bins: int = 40
+        speeds: np.ndarray, values: np.ndarray, bins: int = 40
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Average ``values`` into uniform speed bins."""
     lo, hi = float(np.min(speeds)), float(np.max(speeds))
@@ -112,13 +112,13 @@ def _fit_coast(samples: Sequence[Sample]) -> Tuple[float, float]:
     speeds = np.array([s[0] for s in samples])
     decel = np.array([-s[1] for s in samples])
     speeds, decel = _bin_by_speed(speeds, decel)
-    design = np.column_stack([np.ones_like(speeds), speeds**2])
+    design = np.column_stack([np.ones_like(speeds), speeds ** 2])
     (c0, c2), *_ = np.linalg.lstsq(design, decel, rcond=None)
     return float(max(c0, 0.0)), float(max(c2, 0.0))
 
 
 def _fit_traction(
-    samples: Sequence[Sample], roll_c0: float, drag_c2: float
+        samples: Sequence[Sample], roll_c0: float, drag_c2: float
 ) -> Tuple[float, float]:
     """Jointly fit ``a_open(v) = min(a_max_0, specific_power / v)``."""
     speeds = np.array([s[0] for s in samples])
@@ -126,7 +126,7 @@ def _fit_traction(
     # Full-throttle NET acceleration minus the (negative) resistance leaves the
     # drivetrain's tractive contribution, which is what the two coefficients
     # describe.
-    tractive = accel + roll_c0 + drag_c2 * speeds**2
+    tractive = accel + roll_c0 + drag_c2 * speeds ** 2
     speeds, tractive = _bin_by_speed(speeds, tractive)
 
     peak = float(np.max(tractive))
@@ -156,28 +156,55 @@ def _fit_traction(
 
 
 def _fit_brake(
-    samples: Sequence[Sample], roll_c0: float, drag_c2: float
-) -> float:
-    """Estimate brake authority after rejecting non-physical transients."""
-    values, speeds = [], []
+        samples: Sequence[Sample], roll_c0: float, drag_c2: float
+) -> Tuple[float, float]:
+    """Fit brake authority and the pedal response curve together."""
+    cleaned = []
     for speed, accel, _throttle, brake in samples:
         if brake <= 0.05:
             continue
         coast = -(roll_c0 + drag_c2 * speed * speed)
-        authority = (coast - accel) / brake
-        # A Carlacola cannot produce hundreds of m/s².  Such values indicate
-        # a collision, gear/settling transient, or a command/state mismatch;
-        # accepting them poisons the inverse model.
-        if -2.0 <= authority <= 20.0 and -20.0 <= accel <= 5.0:
-            values.append(authority)
-            speeds.append(speed)
-    if not values:
+        effort = coast - accel
+        if 0.0 < effort <= 20.0 and -20.0 <= accel <= 5.0:
+            cleaned.append((speed, effort, brake))
+    if not cleaned:
         raise ValueError("no physically plausible brake samples")
-    _centres, binned = _bin_by_speed(np.array(speeds), np.array(values), bins=20)
-    authority = float(np.median(binned))
+
+    best = (float("inf"), 1.0, 1.0)
+    for exponent in np.linspace(0.3, 3.0, 136):
+        authorities = [effort / pedal ** exponent for _speed, effort, pedal in cleaned]
+        authority = float(np.median(authorities))
+        error = float(np.mean([
+            (authority * pedal ** exponent - effort) ** 2
+            for _speed, effort, pedal in cleaned
+        ]))
+        if error < best[0]:
+            best = error, authority, float(exponent)
+    _error, authority, exponent = best
     if not 0.5 <= authority <= 20.0:
         raise ValueError(f"fitted brake authority is implausible: {authority:.3f}")
-    return authority
+    return authority, exponent
+
+
+def _fit_throttle_exponent(
+        samples: Sequence[Sample], model: LongitudinalModel
+) -> float:
+    """Fit the non-linear throttle response at intermediate pedal levels."""
+    observations = []
+    for speed, accel, throttle, _brake in samples:
+        if not 0.05 < throttle < 0.95:
+            continue
+        tractive = model.tractive_max(speed)
+        fraction = (accel - model.accel_coast(speed)) / max(tractive, 1e-6)
+        if 0.01 < fraction < 1.5:
+            observations.append((throttle, fraction))
+    if not observations:
+        raise ValueError("no physically plausible intermediate-throttle samples")
+    candidates = np.linspace(0.3, 3.0, 136)
+    return float(min(candidates, key=lambda exponent: np.mean([
+        (pedal ** exponent - fraction) ** 2
+        for pedal, fraction in observations
+    ])))
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -215,6 +242,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     throttle_samples: List[Sample] = []
     brake_samples: List[Sample] = []
     holdout: List[Sample] = []
+    pedal_fit: List[Sample] = []
+    brake_holdout: List[Sample] = []
 
     with context:
         try:
@@ -241,10 +270,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                         sim, 0.0, 0.6, ticks=80, settle=0,
                         lateral_config=lateral_cfg, dt=dt,
                     )  # slow down
-                    holdout += _collect(
+                    samples = _collect(
                         sim, level, 0.0, ticks=200, settle=15,
                         lateral_config=lateral_cfg, dt=dt,
                     )
+                    pedal_fit += [sample for i, sample in enumerate(samples) if i % 5]
+                    holdout += [sample for i, sample in enumerate(samples) if i % 5 == 0]
 
                 print(f"{DIM}  stage 4/4  brake levels{RESET}")
                 for level in (0.2, 0.4, 0.8):
@@ -252,10 +283,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                         sim, 1.0, 0.0, ticks=250, settle=0,
                         lateral_config=lateral_cfg, dt=dt,
                     )  # speed up
-                    brake_samples += _collect(
+                    samples = _collect(
                         sim, 0.0, level, ticks=100, settle=8,
                         lateral_config=lateral_cfg, dt=dt,
                     )
+                    brake_samples += [sample for i, sample in enumerate(samples) if i % 5]
+                    brake_holdout += [
+                        sample for i, sample in enumerate(samples) if i % 5 == 0
+                    ]
         except PlatoonError as exc:
             print(f"\n{RED}calibration run failed:{RESET} {type(exc).__name__}: {exc}")
             return 1
@@ -268,7 +303,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     roll_c0, drag_c2 = _fit_coast(coast_samples)
     a_max_0, specific_power = _fit_traction(throttle_samples, roll_c0, drag_c2)
     try:
-        brake_authority = _fit_brake(brake_samples, roll_c0, drag_c2)
+        linear_model = LongitudinalModel(
+            a_max_0=a_max_0,
+            specific_power=specific_power,
+            roll_c0=roll_c0,
+            drag_c2=drag_c2,
+        )
+        throttle_exponent = _fit_throttle_exponent(pedal_fit, linear_model)
+        brake_authority, brake_exponent = _fit_brake(
+            brake_samples, roll_c0, drag_c2
+        )
     except ValueError as exc:
         print(f"{RED}calibration rejected:{RESET} {exc}")
         return 1
@@ -279,6 +323,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         roll_c0=round(roll_c0, 5),
         drag_c2=round(drag_c2, 7),
         brake_authority=round(brake_authority, 4),
+        throttle_exponent=round(throttle_exponent, 4),
+        brake_exponent=round(brake_exponent, 4),
     )
 
     # validation on the held-out intermediate throttle levels
@@ -292,17 +338,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         ]
         return float(np.sqrt(np.mean(np.square(errors))))
 
-    fitted_rms = rms(model, holdout)
-    default_rms = rms(default, holdout)
+    validation = holdout + brake_holdout
+    fitted_rms = rms(model, validation)
+    default_rms = rms(default, validation)
 
     print(f"\n{BOLD}fitted coefficients{RESET}\n")
     print(f"  {'':<20s} {'default':>10s} {'fitted':>10s}")
-    for name in ("a_max_0", "specific_power", "roll_c0", "drag_c2", "brake_authority"):
+    for name in (
+            "a_max_0", "specific_power", "roll_c0", "drag_c2",
+            "brake_authority", "throttle_exponent", "brake_exponent",
+    ):
         print(f"  {name:<20s} {getattr(default, name):>10.4f} "
               f"{getattr(model, name):>10.4f}")
 
-    print(f"\n{BOLD}validation{RESET}  {DIM}held-out throttle levels "
-          f"0.25 / 0.50 / 0.75, n={len(holdout)}{RESET}\n")
+    print(f"\n{BOLD}validation{RESET}  {DIM}held-out samples from every "
+          f"intermediate pedal level, n={len(validation)}{RESET}\n")
     print(f"  default model RMS error   {default_rms:7.4f} m/s^2")
     print(f"  fitted  model RMS error   {fitted_rms:7.4f} m/s^2")
     if fitted_rms < default_rms:
@@ -326,6 +376,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "throttle": len(throttle_samples),
                 "brake": len(brake_samples),
                 "holdout": len(holdout),
+                "brake_holdout": len(brake_holdout),
             },
             "validation_rms_ms2": round(fitted_rms, 5),
             "default_rms_ms2": round(default_rms, 5),

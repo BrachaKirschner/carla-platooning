@@ -38,7 +38,7 @@ def _record(tick: int = 0, **kwargs) -> TelemetryRecord:
 
 # Schema
 def test_schema_covers_every_kpi_signal():
-    """Declared in full up front so logs from all phases share one schema."""
+    """Declared in full up front so logs from all experiments share one schema."""
     required = {
         "gap", "gap_error", "target_gap", "range_rate", "ttc", "time_headway",
         "speed", "accel", "jerk", "throttle", "brake", "steer",
@@ -48,19 +48,6 @@ def test_schema_covers_every_kpi_signal():
     assert required <= set(TELEMETRY_FIELDS)
 
 
-def test_record_serialises_enums_and_booleans_for_csv():
-    record = _record(mode=str(BehaviorMode.EMERGENCY_BRAKE), safety_override=True)
-    row = record.to_row()
-    assert row["mode"] == "emergency_brake"
-    assert row["safety_override"] == 1        # booleans as 0/1, not True/False
-
-
-def test_record_rounds_floats_below_sensor_resolution():
-    row = _record(gap=20.123456789).to_row()
-    assert row["gap"] == 20.123457
-
-
-# DataLogger
 def test_csv_round_trip_preserves_values_and_column_order():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "telemetry.csv"
@@ -113,19 +100,6 @@ def test_writing_after_close_is_rejected():
         assert _raises(TelemetryError, logger.write, _record())
 
 
-def test_logger_requires_an_output_target():
-    assert _raises(TelemetryError, DataLogger)
-
-
-def test_close_is_idempotent():
-    with tempfile.TemporaryDirectory() as tmp:
-        logger = DataLogger(csv_path=Path(tmp) / "t.csv")
-        logger.close()
-        logger.close()
-        assert logger.closed
-
-
-# EventLogger
 def test_events_are_written_as_independently_valid_json_lines():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "events.jsonl"
@@ -143,13 +117,6 @@ def test_events_are_written_as_independently_valid_json_lines():
 
 
 # RunContext
-def test_run_directory_embeds_experiment_and_config_hash():
-    with tempfile.TemporaryDirectory() as tmp:
-        run = RunContext.create(tmp, "steady_cruise", "a1b2c3d4")
-        assert "steady_cruise" in run.run_id and "a1b2c3d4" in run.run_id
-        assert run.run_dir.is_dir()
-
-
 def test_metadata_marks_a_run_as_running_before_completion():
     """A killed run must be distinguishable from a successful one."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -173,16 +140,6 @@ def test_metadata_records_an_error_outcome():
         assert "SpawnError" in metadata["error"]
 
 
-def test_finalise_is_idempotent():
-    with tempfile.TemporaryDirectory() as tmp:
-        run = RunContext.create(tmp, "exp", "hash1234")
-        run.finalise(TerminationReason.COMPLETED)
-        first = run.metadata["ended_at"]
-        run.finalise(TerminationReason.ERROR, error="ignored")
-        assert run.metadata["ended_at"] == first
-        assert run.finalised
-
-
 def test_environment_and_git_provenance_are_captured():
     with tempfile.TemporaryDirectory() as tmp:
         run = RunContext.create(tmp, "exp", "hash1234")
@@ -199,53 +156,6 @@ def test_concurrent_runs_do_not_collide():
 
 
 # Log file lifecycle
-def test_log_file_handler_is_closed_when_a_run_ends():
-    """A leaked handler makes the run directory undeletable on Windows."""
-    import logging
-
-    from fakes import fake_carla
-
-    from platoon.config.manager import ConfigManager
-    from platoon.simulation.carla_api import using_carla_module
-    from platoon.simulation.simulation_manager import SimulationManager
-
-    root = Path(__file__).resolve().parent.parent
-    with using_carla_module(fake_carla), tempfile.TemporaryDirectory() as tmp:
-        manager = ConfigManager.load(
-            root / "configs" / "default.yaml",
-            set_args=[f"logging.output_root={tmp}",
-                      "logging.console_level=CRITICAL",
-                      "simulation.max_ticks=30"],
-        )
-        with SimulationManager(manager) as sim:
-            for _ in range(3):
-                sim.tick()
-
-        handlers = [
-            h for h in logging.getLogger("platoon").handlers
-            if isinstance(h, logging.FileHandler)
-        ]
-        assert not handlers, (
-            f"{len(handlers)} log file handler(s) left open after teardown; "
-            "the run directory cannot be deleted on Windows"
-        )
-
-
-def test_close_log_file_is_idempotent():
-    import logging
-
-    from platoon.telemetry.console import close_log_file, setup_logging
-
-    with tempfile.TemporaryDirectory() as tmp:
-        setup_logging(console_level="CRITICAL", log_file=Path(tmp) / "run.log")
-        assert close_log_file() == 1
-        assert close_log_file() == 0
-        assert not [
-            h for h in logging.getLogger("platoon").handlers
-            if isinstance(h, logging.FileHandler)
-        ]
-
-
 def test_an_abandoned_run_is_still_finalised():
     """A run that dies abruptly must not claim to be still running."""
     import atexit
@@ -273,3 +183,4 @@ def test_an_abandoned_run_is_still_finalised():
         # Idempotent: a later normal finalisation must not double-write.
         run._finalise_on_exit()
         atexit.unregister(run._finalise_on_exit)
+

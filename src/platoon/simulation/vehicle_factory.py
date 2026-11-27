@@ -10,8 +10,8 @@ from platoon.core.enums import PlatoonRole
 from platoon.core.exceptions import BlueprintNotFoundError, SpawnError
 from platoon.simulation.carla_api import get_carla
 from platoon.simulation.world_manager import tm_achievable_speed_kmh
-from platoon.utils.geometry import normalise_angle
 from platoon.telemetry.console import get_logger
+from platoon.utils.geometry import normalise_angle
 from platoon.vehicles.registry import ActorRegistry
 from platoon.vehicles.vehicle import Vehicle
 
@@ -27,47 +27,47 @@ _SPAWN_Z_OFFSET = 0.3
 #: junction branch is detected before the platoon is diverted.
 _LANE_WALK_STEP = 2.0
 
-#: Step size for the FORWARD viability walk, metres. Deliberately coarser than
-#: the backward walk: that one places vehicles and must not step over a branch,
-#: while this one only asks "does drivable lane continue for a kilometre or
-#: two". At 2 m a 1.7 km requirement costs ~870 RPCs per candidate spawn point,
-#: times every candidate on the map.
+#: Step size for the forward viability walk, metres. Placement uses the finer
+#: backward step because it needs more accurate geometry.
 _FORWARD_WALK_STEP = 10.0
 
-#: Hard ceiling on the number of steps in one forward walk. The requirement scales with
-#: the run's duration -- an 80 s scenario at 22 m/s asks for 2 km -- so a fixed step
-#: size makes the cost of the check grow without bound.
+#: Maximum number of waypoint steps used for one forward check.
 _FORWARD_WALK_MAX_STEPS = 150
 
-#: Arc length of the lane-segment buckets used to recognise that a forward
-#: route has closed into a loop, metres.
+#: Chord measurements on long bends are slightly shorter than the requested
+#: waypoint distance. This tolerance prevents that approximation from
+#: rejecting a route that reaches the step budget without ending.
+_FORWARD_ACCEPTANCE_RATIO = 0.95
+
+#: Size of the OpenDRIVE ``s`` buckets used for forward-loop detection.
 _LOOP_BUCKET_M = 25.0
 
-#: How far the walk must have travelled since a lane segment was first seen before
-#: returning to it counts as a genuine loop, metres. Without this, loop detection fired
-#: on the FIRST step and the forward check became a no-op that passed every spawn point
-#: on the map.
+#: Minimum travel before a repeated lane bucket is treated as a loop.
 _LOOP_MIN_TRAVEL_M = 100.0
 
-#: OpenDRIVE signal type for a posted speed limit (German StVO 274, which is
-#: what CARLA's maps use). Queried per candidate spawn point so the factory can
-#: tell a motorway from a slip road before anything is spawned.
+#: OpenDRIVE signal type used by CARLA maps for speed-limit signs.
 _SPEED_LIMIT_SIGN_TYPE = "274"
 
 #: How far ahead a candidate spawn point is searched for a posted limit, metres.
 _POSTED_LIMIT_LOOKAHEAD_M = 200.0
 
-#: Speed-limit suitability ranks, ordered so that plain tuple comparison
-#: prefers a road the platoon can actually cruise on. "Unknown" sits between
-#: the two: on a build or a map that exposes no speed-limit landmarks every
-#: candidate scores the same and selection falls back to geometry alone,
-#: exactly as it did before this criterion existed.
+#: Speed-limit ranks used only to order otherwise usable automatic candidates.
 _LIMIT_SUPPORTS_TARGET = 0
 _LIMIT_UNKNOWN = 1
 _LIMIT_TOO_SLOW = 2
 
-#: Provisional half-length used before a follower's true extent is known.
-_NOMINAL_EXTENT_X = 3.0
+#: Conservative half-length used for the initial spawn. The longest configured
+#: fallback is the 4.2 m half-length fire truck; the actor is then moved to its
+#: exact position after its bounding box is available.
+_PROVISIONAL_EXTENT_X = 5.0
+
+#: Conservative length used to screen automatic spawn points. It covers a
+#: predecessor and a provisionally placed follower at the maximum assumed
+#: half-length.
+_ESTIMATED_VEHICLE_LENGTH_M = 2.0 * _PROVISIONAL_EXTENT_X
+
+_DISTANCE_TOLERANCE_M = 1e-3
+_POSITION_TOLERANCE_M = 0.05
 
 #: A walk step must achieve at least this fraction of its requested distance to
 #: count as progress. Below it the lane graph is not advancing.
@@ -77,14 +77,12 @@ _MIN_WALK_PROGRESS = 0.25
 #: single short step is normal at a road boundary; a run of them is not.
 _MAX_STALLED_STEPS = 3
 
-#: Total heading change tolerated across the whole platoon, radians (~20 deg). Spacing
-#: is defined bumper-to-bumper along the follower's heading, so on a bend the projected
-#: chord is shorter than the arc the vehicles were placed along, and the achieved gap is
-#: smaller than the configured one.
+#: Total heading change tolerated across the platoon, radians (about 20 degrees).
 _MAX_SPAWN_HEADING_CHANGE = 0.35
 
+
 class VehicleFactory:
-    """Creates platoon vehicles with matched physics and correct geometry."""
+    """Create platoon vehicles and check their initial spacing."""
 
     def __init__(
         self,
@@ -99,25 +97,36 @@ class VehicleFactory:
         self._map = world.get_map()
         self._blueprint_library = world.get_blueprint_library()
         self._resolved_blueprints: dict[str, str] = {}
-        #: The spawn point actually used, after any auto-selection.
+        self._warned_fallbacks: set[tuple[str, str]] = set()
         self._selected_spawn_point: Optional[int] = None
-        #: Drivable lane the leader needs ahead of the spawn point, metres.
-        #: Set by SimulationManager from the run duration and cruise speed.
-        self._forward_required: float = forward_required_m
+        self._initial_gaps: Optional[list[float]] = None
+        self._spawn_started = False
+        if not math.isfinite(forward_required_m) or forward_required_m <= 0.0:
+            raise ValueError("forward_required_m must be a positive finite value")
+        self._forward_required = float(forward_required_m)
 
     # blueprints
     def resolve_blueprint(self, preferred: str, fallbacks: Sequence[str] = ()) -> Any:
         """Find a usable blueprint, trying the preferred id then fallbacks."""
-        candidates: List[str] = [preferred] + [f for f in fallbacks if f != preferred]
+        candidates = list(dict.fromkeys((preferred, *fallbacks)))
         for candidate in candidates:
-            matches = self._blueprint_library.filter(candidate)
+            matches = sorted(
+                (
+                    blueprint
+                    for blueprint in self._blueprint_library.filter(candidate)
+                    if str(blueprint.id).startswith("vehicle.")
+                ),
+                key=lambda blueprint: str(blueprint.id),
+            )
             if matches:
                 blueprint = matches[0]
-                if candidate != preferred:
+                warning_key = (preferred, str(blueprint.id))
+                if candidate != preferred and warning_key not in self._warned_fallbacks:
                     _log.warning(
                         "blueprint %r unavailable on this CARLA build; using %r",
                         preferred, blueprint.id,
                     )
+                    self._warned_fallbacks.add(warning_key)
                 self._resolved_blueprints[preferred] = str(blueprint.id)
                 return blueprint
 
@@ -129,11 +138,9 @@ class VehicleFactory:
 
     @staticmethod
     def _configure_blueprint(blueprint: Any, role_name: str) -> Any:
-        """Set attributes needed for deterministic, identifiable actors."""
+        """Set the actor role and choose a consistent available color."""
         if blueprint.has_attribute("role_name"):
             blueprint.set_attribute("role_name", role_name)
-        # Pin the colour: a randomised recommended value would differ between
-        # otherwise identical runs and pollute recorded video comparisons.
         if blueprint.has_attribute("color"):
             recommended = blueprint.get_attribute("color").recommended_values
             if recommended:
@@ -167,76 +174,118 @@ class VehicleFactory:
                 f"spawn_point_index={index} exceeds the {len(spawn_points)} spawn "
                 f"points on {self._map.name!r}"
             )
-        self._selected_spawn_point = index
-
-        return self._map.get_waypoint(
+        waypoint = self._map.get_waypoint(
             spawn_points[index].location,
             project_to_road=True,
             lane_type=carla.LaneType.Driving,
         )
+        if waypoint is None:
+            raise SpawnError(
+                f"spawn_point_index={index} on {self._map.name!r} cannot be "
+                "projected onto a driving lane"
+            )
+        if bool(getattr(waypoint, "is_junction", False)):
+            raise SpawnError(
+                f"spawn_point_index={index} on {self._map.name!r} is inside a "
+                "junction; choose a point on an unbranched lane"
+            )
+        self._selected_spawn_point = index
+        return waypoint
 
     def _required_lane_length(self) -> float:
         """Straight lane the platoon needs behind the head vehicle, metres."""
         cfg = self._config
-        # The true extent is unknown before spawning, so a nominal full length
-        # is used with margin; the walk itself is corrected per vehicle.
-        nominal_length = 2.0 * _NOMINAL_EXTENT_X + 3.0
-        return (cfg.size - 1) * (cfg.initial_gap_m + nominal_length)
+        return (cfg.size - 1) * (
+            cfg.initial_gap_m + _ESTIMATED_VEHICLE_LENGTH_M
+        )
 
-    def _measure_forward(self, waypoint: Any, distance: float) -> float:
-        """Continuous drivable lane AHEAD of ``waypoint``, metres."""
+    @staticmethod
+    def _waypoint_key(waypoint: Any) -> tuple[int, int, int, int] | None:
+        """Return a lane-position key when the waypoint exposes valid ``s``."""
+        try:
+            s = float(waypoint.s)
+            if not math.isfinite(s):
+                return None
+            return (
+                int(waypoint.road_id),
+                int(getattr(waypoint, "section_id", 0)),
+                int(waypoint.lane_id),
+                math.floor(s / _LOOP_BUCKET_M),
+            )
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None
+
+    @staticmethod
+    def _choose_continuation(current: Any, options: Sequence[Any]) -> Any:
+        """Choose the straightest deterministic continuation of the same lane."""
+        same_lane = [
+            option
+            for option in options
+            if option.road_id == current.road_id
+            and option.lane_id == current.lane_id
+        ]
+        candidates = same_lane or list(options)
+        heading = math.radians(current.transform.rotation.yaw)
+        return min(
+            candidates,
+            key=lambda option: (
+                abs(
+                    normalise_angle(
+                        math.radians(option.transform.rotation.yaw) - heading
+                    )
+                ),
+                int(option.road_id),
+                int(getattr(option, "section_id", 0)),
+                int(option.lane_id),
+                float(getattr(option, "s", 0.0)),
+            ),
+        )
+
+    def _measure_forward(self, waypoint: Any, distance: float) -> tuple[float, bool]:
+        """Return approximate forward distance and whether the route is usable."""
         current = waypoint
         travelled = 0.0
-        steps = 0
-        # A highway loop provides unlimited forward lane, and walking it to an
-        # 8 km budget would cost thousands of RPCs. Revisiting a lane segment
-        # already seen means the route closes on itself, so the requirement is
-        # satisfied however large it is.
-        #
-        # "Already seen" has to mean seen a LONG WAY BACK. The bucket is 25 m
-        # wide and a step is 10 m, so consecutive steps routinely land in the
-        # same bucket; treating that as a loop declared every route closed
-        # after one step. Recording how far along the walk each bucket was
-        # first entered lets a revisit be judged on the distance covered since,
-        # which is what "closes on itself" actually means.
-        first_seen: dict = {}
+        first_seen: dict[tuple[int, int, int, int], float] = {}
         step = max(_FORWARD_WALK_STEP, distance / _FORWARD_WALK_MAX_STEPS)
-        max_steps = int(distance / step) + 50
 
-        while travelled < distance and steps < max_steps:
-            key = (current.road_id, current.lane_id,
-                   int(getattr(current, "s", 0.0) / _LOOP_BUCKET_M))
-            previously = first_seen.get(key)
-            if previously is not None and travelled - previously >= _LOOP_MIN_TRAVEL_M:
-                _log.debug("forward route closes into a loop after %.0f m", travelled)
-                return distance
-            if previously is None:
-                first_seen[key] = travelled
-
-            options = current.next(step)
-            if not options:
+        for _ in range(_FORWARD_WALK_MAX_STEPS):
+            if travelled + _DISTANCE_TOLERANCE_M >= distance:
                 break
-            same = [o for o in options
-                    if o.road_id == current.road_id and o.lane_id == current.lane_id]
-            if same:
-                chosen = same[0]
-            else:
-                heading = math.radians(current.transform.rotation.yaw)
-                chosen = min(options, key=lambda o: abs(normalise_angle(
-                    math.radians(o.transform.rotation.yaw) - heading)))
+            key = self._waypoint_key(current)
+            if key is not None:
+                previously = first_seen.get(key)
+                if (
+                    previously is not None
+                    and travelled - previously >= _LOOP_MIN_TRAVEL_M
+                ):
+                    # A repeated lane position is enough for spawn screening;
+                    # it is not a general proof that every route stays on the loop.
+                    _log.debug("forward route repeats after %.0f m", travelled)
+                    return distance, True
+                if previously is None:
+                    first_seen[key] = travelled
+
+            requested = min(step, distance - travelled)
+            options = current.next(requested)
+            if not options:
+                return travelled, False
+            chosen = self._choose_continuation(current, options)
             moved = math.hypot(
                 chosen.transform.location.x - current.transform.location.x,
                 chosen.transform.location.y - current.transform.location.y,
             )
-            if moved < 1e-3:
-                break
+            if not math.isfinite(moved) or moved < _DISTANCE_TOLERANCE_M:
+                return travelled, False
             travelled += moved
             current = chosen
-            steps += 1
-        return travelled
+        if travelled + _DISTANCE_TOLERANCE_M >= distance:
+            return travelled, True
+        # A continuous walk can fall slightly short because planar chords are
+        # shorter than the waypoint distances requested along a bend.
+        return travelled, travelled >= distance * _FORWARD_ACCEPTANCE_RATIO
 
     def _posted_speed_limit_kmh(self, waypoint: Any) -> Optional[float]:
-        """Lowest posted limit on the stretch AT this spawn point, km/h."""
+        """Lowest valid speed-limit sign found ahead, in km/h."""
         try:
             landmarks = waypoint.get_landmarks_of_type(
                 _POSTED_LIMIT_LOOKAHEAD_M, _SPEED_LIMIT_SIGN_TYPE
@@ -249,12 +298,13 @@ class VehicleFactory:
                 value = float(landmark.value)
             except (AttributeError, TypeError, ValueError):
                 continue
-            if value > 1.0:
+            unit = str(getattr(landmark, "unit", "km/h")).lower()
+            if math.isfinite(value) and value > 0.0 and unit in ("km/h", "kmh"):
                 limits.append(value)
         return min(limits) if limits else None
 
     def _speed_limit_rank(self, limit_kmh: Optional[float]) -> int:
-        """Rank a candidate by whether the platoon belongs on that road."""
+        """Rank a candidate using the speed-limit signs found ahead."""
         if limit_kmh is None:
             return _LIMIT_UNKNOWN
         target = self._config.target_cruise_kmh
@@ -265,49 +315,56 @@ class VehicleFactory:
     def _measure_stretch(self, waypoint: Any, distance: float) -> dict:
         """Measure the lane behind ``waypoint`` without raising.
 
-        Returns arc length, total heading change and whether a junction is
-        crossed. Used by :meth:`_find_usable_spawn_point` to test candidates,
-        which cannot use ``_walk_back`` because that raises on the first
-        unusable one.
+        Returns approximate planar distance, total heading change and whether
+        a junction is crossed. Used by :meth:`_find_usable_spawn_point` to test
+        candidates, which cannot use ``_walk_back`` because that raises on the
+        first unusable one.
         """
         current = waypoint
-        arc = 0.0
+        measured = 0.0
         turned = 0.0
-        junction = False
+        junction = bool(getattr(current, "is_junction", False))
         remaining = distance
-        steps = 0
+        max_steps = (
+            math.ceil(distance / (_LANE_WALK_STEP * _MIN_WALK_PROGRESS))
+            + _MAX_STALLED_STEPS
+        )
 
-        while remaining > 1e-3 and steps < 400:
+        for _ in range(max_steps):
+            if remaining <= _DISTANCE_TOLERANCE_M:
+                break
             options = current.previous(min(_LANE_WALK_STEP, remaining))
             if not options:
-                return {"arc": arc, "turned": turned, "junction": junction,
+                return {"distance": measured, "turned": turned, "junction": junction,
                         "complete": False}
-            same = [o for o in options
-                    if o.road_id == current.road_id and o.lane_id == current.lane_id]
-            chosen = same[0] if same else options[0]
+            chosen = self._choose_continuation(current, options)
             moved = math.hypot(
                 chosen.transform.location.x - current.transform.location.x,
                 chosen.transform.location.y - current.transform.location.y,
             )
-            if moved < 1e-3:
-                return {"arc": arc, "turned": turned, "junction": junction,
+            if not math.isfinite(moved) or moved < _DISTANCE_TOLERANCE_M:
+                return {"distance": measured, "turned": turned, "junction": junction,
                         "complete": False}
             turned += abs(normalise_angle(
                 math.radians(chosen.transform.rotation.yaw)
                 - math.radians(current.transform.rotation.yaw)
             ))
             junction = junction or bool(getattr(chosen, "is_junction", False))
-            arc += moved
+            measured += moved
             remaining -= moved
             current = chosen
-            steps += 1
 
-        return {"arc": arc, "turned": turned, "junction": junction, "complete": True}
+        return {
+            "distance": measured,
+            "turned": turned,
+            "junction": junction,
+            "complete": remaining <= _DISTANCE_TOLERANCE_M,
+        }
 
     def _stretch_is_usable(self, measurement: dict, needed: float) -> bool:
         return (
             measurement["complete"]
-            and measurement["arc"] >= needed * 0.99
+            and measurement["distance"] + _DISTANCE_TOLERANCE_M >= needed
             and measurement["turned"] <= _MAX_SPAWN_HEADING_CHANGE
             and not measurement["junction"]
         )
@@ -316,40 +373,24 @@ class VehicleFactory:
         """Scan the map for a spawn point with enough straight lane behind it."""
         carla = get_carla()
         spawn_points = self._map.get_spawn_points()
-        # Announced because it is the one startup step that can take a
-        # noticeable time on a real server: every candidate costs several RPCs
-        # and a map has hundreds. Silence here reads as a hang, and twice did.
         _log.info(
             "scanning %d spawn points for %.0f m of straight lane behind and "
             "%.0f m of drivable lane ahead",
             len(spawn_points), needed, self._forward_required,
         )
 
-        # Rank on the CHEAP criteria first, and only then walk the lane ahead,
-        # stopping at the first candidate that satisfies it.
-        #
-        # The forward walk is the only expensive test here -- one RPC per step,
-        # over a requirement that scales with the run's duration. Running it
-        # for every candidate cost 42 MINUTES of wall-clock on Town04 for an
-        # 80 s scenario (2022 m required, ~200 candidates, ~40,000 round
-        # trips), and hammering the server for that long killed it outright.
-        # Only ONE usable spawn point is ever needed, so the ranking decides
-        # the order to try and the walk is done lazily: typically one walk,
-        # and never more than the number of candidates ahead of the winner.
+        # Rank the inexpensive checks first, then measure forward continuity
+        # until one candidate passes.
         ranked: List[tuple] = []
         for index, point in enumerate(spawn_points):
             waypoint = self._map.get_waypoint(
                 point.location, project_to_road=True, lane_type=carla.LaneType.Driving
             )
+            if waypoint is None:
+                continue
             measurement = self._measure_stretch(waypoint, needed)
             if not self._stretch_is_usable(measurement, needed):
                 continue
-            # A road fast enough to cruise on outranks a straighter slow one.
-            # Every candidate here already passed the bend and junction gates,
-            # so the geometry difference between them is small; the difference
-            # between a motorway and a slip road is not. Ranked, never
-            # filtered: if nothing on the map qualifies, the best available
-            # point is still returned and LeaderAgent warns at run time.
             limit = self._posted_speed_limit_kmh(waypoint)
             ranked.append(
                 (self._speed_limit_rank(limit), measurement["turned"],
@@ -357,17 +398,17 @@ class VehicleFactory:
             )
         ranked.sort(key=lambda row: row[:3])
 
-        candidates: List[tuple] = []
+        selected: Optional[tuple] = None
         for rank, turned, index, waypoint, limit in ranked:
-            # The leader drives FORWARD, so the lane ahead is what determines
-            # whether the run is viable at all.
-            forward = self._measure_forward(waypoint, self._forward_required)
-            if forward < self._forward_required * 0.95:
+            forward, route_usable = self._measure_forward(
+                waypoint, self._forward_required
+            )
+            if not route_usable:
                 continue
-            candidates.append((rank, turned, -forward, index, limit))
+            selected = (rank, turned, forward, index, limit)
             break
 
-        if not candidates:
+        if selected is None:
             raise SpawnError(
                 f"no spawn point on {self._map.name} has both {needed:.1f} m of "
                 f"straight, junction-free lane behind it (to place a platoon of "
@@ -377,33 +418,27 @@ class VehicleFactory:
                 f"Try a map with longer straights (Town04 and Town06 have "
                 f"highway sections), or reduce platoon.size or "
                 f"platoon.initial_gap_m.\n"
-                f"Run 'python scripts/diagnose_spawn.py --scan' to see the "
-                f"measurements for every spawn point."
+                f"Inspect the map's spawn points and pin a usable one with "
+                f"platoon.spawn_point_index."
             )
 
-        candidates.sort()
-        best_rank, best_turned, neg_forward, best_index, best_limit = candidates[0]
+        best_rank, best_turned, forward, best_index, best_limit = selected
         _log.info(
             "auto-selected spawn_point_index=%d: %.0f deg of bend over %.1f m "
             "behind, %.0f m of lane ahead (needed %.0f m), road limit %s. "
             "Set platoon.spawn_point_index to pin it.",
             best_index, math.degrees(best_turned), needed,
-            -neg_forward, self._forward_required,
+            forward, self._forward_required,
             "unknown" if best_limit is None else f"{best_limit:.0f} km/h",
         )
         if best_rank == _LIMIT_TOO_SLOW:
-            # Every candidate was too slow, or this is the least-bad of them.
-            # Say so at selection time as well as at run time: by the point
-            # LeaderAgent notices, the spawn decision has already been made.
             _log.warning(
-                "no spawn point on %s is on a road rated for "
-                "platoon.target_cruise_kmh=%.0f km/h; the best available is "
-                "posted at %.0f km/h. The platoon will run on road not "
-                "intended for its cruise speed, which makes the venue a "
-                "confound in any result compared against another map. Pick a "
-                "map with a motorway (Town04, Town06), pin "
-                "platoon.spawn_point_index yourself, or lower the target.",
-                self._map.name, self._config.target_cruise_kmh, best_limit,
+                "selected spawn point %d has a %.0f km/h sign ahead; with the "
+                "configured Traffic Manager margin this is below the %.0f km/h "
+                "cruise target",
+                best_index,
+                best_limit,
+                self._config.target_cruise_kmh,
             )
         return best_index
 
@@ -414,9 +449,15 @@ class VehicleFactory:
         achieved = 0.0
         stalled = 0
         heading_change = 0.0
-        junction_seen = False
+        junction_seen = bool(getattr(current, "is_junction", False))
+        max_steps = (
+            math.ceil(distance / (_LANE_WALK_STEP * _MIN_WALK_PROGRESS))
+            + _MAX_STALLED_STEPS
+        )
 
-        while remaining > 1e-3:
+        for _ in range(max_steps):
+            if remaining <= _DISTANCE_TOLERANCE_M:
+                break
             step = min(_LANE_WALK_STEP, remaining)
             options = current.previous(step)
             if not options:
@@ -424,45 +465,19 @@ class VehicleFactory:
                     f"the lane ends {achieved:.1f} m behind the spawn point; a "
                     f"platoon of {self._config.size} needs ~{distance:.1f} m of "
                     f"continuous lane.\n"
-                    f"Run 'python scripts/diagnose_spawn.py --scan' to find a "
+                    f"Inspect the map's spawn points to find a "
                     f"spawn point with enough lane, then set "
                     f"platoon.spawn_point_index."
                 )
 
-            same_lane = [
-                option for option in options
-                if option.road_id == current.road_id and option.lane_id == current.lane_id
-            ]
-            if same_lane:
-                chosen = same_lane[0]
-            else:
-                if len(options) > 1:
-                    _log.debug(
-                        "junction with %d branches while walking back; taking the first",
-                        len(options),
-                    )
-                chosen = options[0]
+            chosen = self._choose_continuation(current, options)
 
             moved = math.hypot(
                 chosen.transform.location.x - current.transform.location.x,
                 chosen.transform.location.y - current.transform.location.y,
             )
-            if moved < step * _MIN_WALK_PROGRESS:
-                stalled += 1
-                if stalled > _MAX_STALLED_STEPS:
-                    raise SpawnError(
-                        f"the lane graph stopped advancing {achieved:.1f} m behind "
-                        f"the spawn point: previous() returned a waypoint "
-                        f"{moved:.3f} m away when {step:.1f} m was requested, "
-                        f"{stalled} times in a row (road {chosen.road_id}, lane "
-                        f"{chosen.lane_id}, junction={chosen.is_junction}).\n"
-                        f"Continuing would place every follower on top of the "
-                        f"leader.\n"
-                        f"Run 'python scripts/diagnose_spawn.py --scan' to find a "
-                        f"usable spawn point, then set platoon.spawn_point_index."
-                    )
-            else:
-                stalled = 0
+            if not math.isfinite(moved):
+                raise SpawnError("the lane graph returned a non-finite waypoint position")
 
             heading_change += abs(normalise_angle(
                 math.radians(chosen.transform.rotation.yaw)
@@ -471,25 +486,42 @@ class VehicleFactory:
             junction_seen = junction_seen or bool(
                 getattr(chosen, "is_junction", False)
             )
+            if junction_seen:
+                raise SpawnError(
+                    f"the {distance:.1f} m spawn stretch passes through a junction; "
+                    "choose a point on an unbranched lane"
+                )
+            if heading_change > _MAX_SPAWN_HEADING_CHANGE:
+                raise SpawnError(
+                    f"the lane turns {math.degrees(heading_change):.0f} degrees "
+                    f"within the {distance:.1f} m the platoon occupies.\n"
+                    "This bend is too sharp for reliable initial gap placement.\n"
+                    "Inspect the map's spawn points to find a "
+                    "straight stretch, then set platoon.spawn_point_index."
+                )
+
+            if moved < step * _MIN_WALK_PROGRESS:
+                stalled += 1
+                if stalled >= _MAX_STALLED_STEPS:
+                    raise SpawnError(
+                        f"the lane graph stopped advancing {achieved:.1f} m behind "
+                        f"the spawn point: previous() returned a waypoint "
+                        f"{moved:.3f} m away when {step:.1f} m was requested, "
+                        f"{stalled} times in a row (road {chosen.road_id}, lane "
+                        f"{chosen.lane_id}, junction={chosen.is_junction}).\n"
+                        f"Inspect the map's spawn points to find a "
+                        f"usable spawn point, then set platoon.spawn_point_index."
+                    )
+            else:
+                stalled = 0
 
             achieved += moved
             current = chosen
-            # Budget the distance ACHIEVED, not the distance requested, so a
-            # short step is retried rather than silently swallowed.
-            remaining -= max(moved, 1e-3)
-
-        if heading_change > _MAX_SPAWN_HEADING_CHANGE:
+            remaining -= moved
+        if remaining > _DISTANCE_TOLERANCE_M:
             raise SpawnError(
-                f"the lane turns {math.degrees(heading_change):.0f} degrees within "
-                f"the {distance:.1f} m the platoon occupies"
-                + (" and passes through a junction" if junction_seen else "")
-                + ".\n"
-                f"Spacing is measured bumper-to-bumper along the follower's "
-                f"heading, so across a bend this sharp the achieved gap is far "
-                f"smaller than the configured one -- the vehicles would spawn "
-                f"much closer together than requested.\n"
-                f"Run 'python scripts/diagnose_spawn.py --scan' to find a "
-                f"straight stretch, then set platoon.spawn_point_index."
+                f"the lane graph did not complete the {distance:.1f} m backward "
+                f"walk within {max_steps} steps"
             )
 
         return current
@@ -515,30 +547,36 @@ class VehicleFactory:
             raise SpawnError(
                 f"could not spawn {label} ({blueprint.id}) at "
                 f"({transform.location.x:.1f}, {transform.location.y:.1f}). The "
-                "point is occupied -- usually by leaked actors from a previous "
-                "run (set carla.reload_map: true) or by too small an "
-                "initial_gap_m for these vehicle lengths."
+                "pose may intersect another actor or map geometry. Clean up the "
+                "previous run and check the selected spawn point and gap."
             )
-        self._registry.register(actor, label=f"{label}:{blueprint.id}#{actor.id}")
+        try:
+            self._registry.register(actor, label=f"{label}:{blueprint.id}#{actor.id}")
+        except BaseException:
+            try:
+                actor.destroy()
+            except Exception:
+                pass
+            raise
         return actor
 
     def spawn_platoon(self, settle: Optional[Callable[[], Any]] = None) -> List[Vehicle]:
         """Spawn the full platoon, leader first, along a single lane."""
+        if self._spawn_started:
+            raise SpawnError("a VehicleFactory can only spawn one platoon")
+        self._spawn_started = True
+
         def advance() -> None:
             if settle is not None:
                 settle()
             else:
-                # No callable supplied: fall back to ticking the world
-                # directly. Loud rather than silent, because measuring
-                # geometry without a tick returns the origin.
                 try:
                     self._world.tick()
                 except Exception as exc:  # pragma: no cover - version dependent
                     raise SpawnError(
                         "could not advance the world after spawning "
-                        f"({exc}). Actor transforms are only published on "
-                        "tick, so spawn geometry cannot be verified without "
-                        "one. Pass a settle callable to spawn_platoon()."
+                        f"({exc}). Pass a settle callable to spawn_platoon() "
+                        "when the simulation clock owns world ticks."
                     ) from exc
         cfg = self._config
         head = self._spawn_waypoint()
@@ -558,24 +596,34 @@ class VehicleFactory:
             name="leader",
         )
         vehicles: List[Vehicle] = [leader]
+        if not all(
+            math.isfinite(value) and value > 0.0
+            for value in (leader.length, leader.width)
+        ) or not all(
+            math.isfinite(value)
+            for value in (leader.front_overhang, leader.rear_overhang)
+        ):
+            raise SpawnError(
+                "leader has invalid planar bounding-box geometry"
+            )
         _log.info(
             "spawned leader %s (id=%d, length=%.2f m)",
             leader.type_id, leader.id, leader.length,
         )
 
-        # Cumulative centre-to-centre distance behind the leader.
+        # Cumulative actor-origin distance behind the leader.
         cumulative = 0.0
-        previous_extent = leader.extent_x
+        previous_rear = leader.rear_overhang
 
         for index in range(1, cfg.size):
             blueprint = self._configure_blueprint(
                 self.resolve_blueprint(follower_bp_template, cfg.blueprint_fallbacks),
                 f"platoon_follower_{index}",
             )
-            # Centre-to-centre = gap + half-length of each neighbour. The
-            # follower's own extent is not yet knowable, so a nominal value is
-            # used and corrected immediately after spawn.
-            cumulative += cfg.initial_gap_m + previous_extent + _NOMINAL_EXTENT_X
+            # Spawn conservatively, then correct for the actor's front overhang.
+            cumulative += (
+                cfg.initial_gap_m + previous_rear + _PROVISIONAL_EXTENT_X
+            )
             waypoint = self._walk_back(head, cumulative)
 
             actor = self._spawn_actor(blueprint, waypoint.transform, f"follower_{index}")
@@ -587,23 +635,28 @@ class VehicleFactory:
                 name=f"follower_{index}",
             )
 
-            # Correct for the difference between the nominal and true extent,
-            # so the achieved gap matches the configured one rather than
-            # drifting by half a vehicle length per platoon position. The
-            # bounding box IS available before a tick; only the transform is
-            # not, so this correction is computed from waypoints alone.
-            correction = follower.extent_x - _NOMINAL_EXTENT_X
-            if abs(correction) > 0.05:
-                cumulative += correction
-                corrected = self._walk_back(head, cumulative)
-                actor.set_transform(self._lifted(corrected.transform))
+            if not all(
+                math.isfinite(value) and value > 0.0
+                for value in (follower.length, follower.width)
+            ) or not all(
+                math.isfinite(value)
+                for value in (follower.front_overhang, follower.rear_overhang)
+            ):
+                raise SpawnError(
+                    f"follower_{index} has invalid planar bounding-box geometry"
+                )
+            correction = follower.front_overhang - _PROVISIONAL_EXTENT_X
+            cumulative += correction
+            corrected = self._walk_back(head, cumulative)
+            actor.set_transform(self._lifted(corrected.transform))
+            if abs(correction) > _POSITION_TOLERANCE_M:
                 _log.debug(
                     "follower_%d: corrected spawn pose by %.2f m for its true "
-                    "half-length %.2f m", index, correction, follower.extent_x,
+                    "front overhang %.2f m", index, correction, follower.front_overhang,
                 )
 
             vehicles.append(follower)
-            previous_extent = follower.extent_x
+            previous_rear = follower.rear_overhang
             _log.info(
                 "spawned follower_%d %s (id=%d, length=%.2f m)",
                 index, follower.type_id, follower.id, follower.length,
@@ -612,9 +665,8 @@ class VehicleFactory:
         if cfg.enforce_identical_physics:
             self._match_physics(vehicles)
 
-        # Publish the spawns before ANY geometry is measured. Two ticks: the
-        # first registers the actors, the second lets `set_transform` above
-        # take effect, since it is also applied through the simulation step.
+        # Advance twice so spawned and repositioned actors are visible in the
+        # world snapshot before geometry is measured.
         advance()
         advance()
 
@@ -623,40 +675,47 @@ class VehicleFactory:
 
     # physics matching
     def _match_physics(self, vehicles: Sequence[Vehicle]) -> None:
-        """Force every follower to the leader's physics parameters."""
+        """Apply the leader's physics control to every follower."""
         if len(vehicles) < 2:
             return
         try:
             reference = vehicles[0].get_physics_control()
         except Exception as exc:  # pragma: no cover - version dependent
-            _log.warning("could not read the leader's physics control: %s", exc)
-            return
+            raise SpawnError(
+                f"could not read the leader's physics control: {exc}"
+            ) from exc
 
-        matched = 0
         for vehicle in vehicles[1:]:
             try:
                 vehicle.apply_physics_control(reference)
-                matched += 1
             except Exception as exc:  # pragma: no cover
-                _log.warning("could not match physics on %s: %s", vehicle.name, exc)
+                raise SpawnError(
+                    f"could not apply the leader's physics control to "
+                    f"{vehicle.name}: {exc}"
+                ) from exc
 
         _log.info(
-            "physics matched across %d/%d followers (mass=%.0f kg)",
-            matched, len(vehicles) - 1, getattr(reference, "mass", float("nan")),
+            "applied leader physics to %d followers (mass=%.0f kg)",
+            len(vehicles) - 1,
+            getattr(reference, "mass", float("nan")),
         )
 
     # verification
     def _verify_spawn_geometry(self, vehicles: Sequence[Vehicle]) -> None:
         """Measure and report the achieved gaps.
 
-        Reporting the achieved rather than the requested geometry means the
-        run metadata describes what was actually simulated. A large deviation
-        indicates lane curvature or an asset-length surprise, and is worth
-        seeing at spawn time rather than inferring from odd Phase 1 results.
+        The stored values are used by :meth:`spawn_geometry_report`, so later
+        vehicle movement does not change the initial metadata.
         """
         target = self._config.initial_gap_m
+        gaps: list[float] = []
         for index in range(1, len(vehicles)):
             gap = vehicles[index].gap_to(vehicles[index - 1])
+            if not math.isfinite(gap):
+                raise SpawnError(
+                    f"initial gap for follower_{index} is not finite ({gap!r})"
+                )
+            gaps.append(gap)
             error = gap - target
             level = _log.warning if abs(error) > 1.0 else _log.info
             level(
@@ -665,12 +724,16 @@ class VehicleFactory:
             )
             if gap <= 0.0:
                 raise SpawnError(
-                    f"follower_{index} overlaps the vehicle ahead (gap={gap:.2f} m). "
-                    f"Increase platoon.initial_gap_m above {abs(gap) + target:.1f} m."
+                    f"follower_{index} has non-positive longitudinal clearance "
+                    f"to the vehicle ahead (gap={gap:.2f} m); check the spawn "
+                    "point, vehicle geometry, and initial gap"
                 )
+        self._initial_gaps = gaps
 
     def spawn_geometry_report(self, vehicles: Sequence[Vehicle]) -> dict:
-        """Serialisable spawn summary for the run metadata."""
+        """Serializable spawn summary for the run metadata."""
+        if self._initial_gaps is None:
+            raise SpawnError("spawn geometry has not been verified")
         return {
             "blueprints": self.resolved_blueprints,
             "spawn_point_index": self._selected_spawn_point,
@@ -688,8 +751,5 @@ class VehicleFactory:
                 }
                 for v in vehicles
             ],
-            "initial_gaps_m": [
-                round(vehicles[i].gap_to(vehicles[i - 1]), 3)
-                for i in range(1, len(vehicles))
-            ],
+            "initial_gaps_m": [round(gap, 3) for gap in self._initial_gaps],
         }

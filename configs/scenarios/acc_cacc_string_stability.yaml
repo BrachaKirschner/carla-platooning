@@ -1,0 +1,53 @@
+# ACC/CACC comparison: the string-stability experiment.
+#
+#   python scripts/sweep_string_stability.py --offline
+#
+# Four followers rather than two: string stability is a property of PROPAGATION,
+# so more positions give more independent gain measurements and make a single
+# noisy pair less able to dominate the verdict.
+
+includes: [v2v_steady_cruise.yaml]
+
+experiment:
+  name: acc_cacc_string_stability
+  description: >-
+    Sinusoidal leader excitation with the CACC feedforward swept from zero.
+    Measures the spacing-error propagation gain |Gamma| along the platoon and
+    locates the feedforward at which it crosses 1.
+  scenario: sine_excitation
+  tags: [acc_cacc, cacc, string_stability]
+  kpi_settle_s: 15.0
+
+platoon:
+  size: 5                  # leader + 4 followers
+
+leader:
+  # The string-stability measurement needs an EXACT velocity trajectory: the
+  # error gain is a ratio of amplitudes at one frequency, so any attenuation or
+  # phase lag in realising the excitation changes the result. The Traffic
+  # Manager tracks a desired speed with its own lag, so this scenario keeps the
+  # project's own longitudinal control for the leader.
+  #
+  # Consequence on real CARLA: with autopilot off the leader also steers
+  # itself, which is the weakest part of the stack (docs/REPORT.md, Sections 2.6 and 7).
+  # Prefer a long straight stretch for this scenario.
+  use_autopilot: false
+  profile: sine
+  cruise_speed_kmh: 80.0
+  event_time_s: 15.0
+  sine_amplitude_kmh: 3.0
+  sine_period_s: 15.0
+
+simulation:
+  max_ticks: 4000          # 200 s
+
+control:
+  longitudinal:
+    controller: cacc       # CACC configuration; see docs/REPORT.md, Section 2.4
+    kff: 0.58
+    # Margin for the plant's jerk amplification at the throttle/brake
+    # crossover, which the sinusoidal excitation traverses on every cycle.
+    # The same argument as in the safety scenarios; the
+    # global default stays 1.0 because scenarios that never cross the
+    # boundary pay tracking error for headroom they do not need.
+    jerk_command_fraction: 0.9

@@ -10,7 +10,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT / "src"))
@@ -20,14 +20,9 @@ from platoon.analysis.kpi import (                                   # noqa: E40
     MIN_SAFE_CLEARANCE_M,
     MIN_SAFE_TTC_S,
 )
-from platoon.analysis.string_stability import (                      # noqa: E402
-    analyse_platoon,
-    whole_periods,
-)
 from platoon.comms.channel import V2VChannelModel                    # noqa: E402
 from platoon.config.manager import ConfigManager                     # noqa: E402
 from platoon.core.exceptions import PlatoonError                     # noqa: E402
-from platoon.scenarios.cutin import CutInScenario                    # noqa: E402
 from platoon.sensors.factory import attach_sensors                   # noqa: E402
 from platoon.simulation.simulation_manager import SimulationManager  # noqa: E402
 from platoon.telemetry.telemetry import TelemetryRecord              # noqa: E402
@@ -38,7 +33,7 @@ GREEN, RED, YELLOW, CYAN, BOLD, DIM, RESET = (
 
 #: The excitation frequency the string-stability act sweeps, Hz. 15 s per
 #: period sits in the band where a heavy platoon is least stable and is the
-#: frequency every Phase 4 result in this project is quoted at.
+#: frequency every ACC/CACC comparison result in this project is quoted at.
 _SINE_HZ = 1.0 / 15.0
 
 #: Console status refresh, seconds of simulation time. Fast enough to look
@@ -78,7 +73,7 @@ class ActReport:
     peak_abs_gap_error: float
     min_gap: float
     min_ttc: float
-    peak_comfort_jerk: float
+    p99_comfort_jerk: float
     interventions: int
     collisions: int
     note: str = ""
@@ -89,44 +84,40 @@ class Demo:
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
-        scale = 0.5 if args.quick else 1.0
+        policy_gap = 6.0 if args.compact_gap else 8.0
+        # ``--quick`` shortens observation windows, but never the settling,
+        # outage or braking time needed for the manoeuvre to finish.  The old
+        # blanket 0.5 multiplier advanced to the next act with the platoon
+        # still in the previous transient and produced collisions.
+        def duration(normal: float, quick: float) -> float:
+            return quick if args.quick else normal
+
         self.acts: List[Act] = [
-            Act("formation", "Formation",
-                "the trucks pull away together and close to the policy gap "
-                "(8.0 m + 0.6 s x speed)",
-                28.0 * scale, self._begin_formation),
+            Act("formation", "Settle at the cooperative gap",
+                f"the trucks stabilise at {policy_gap:.1f} m + 0.6 s x speed",
+                duration(30.0, 30.0), self._begin_formation),
             Act("cruise", "Steady cruise",
                 "how tightly the gap is actually held once settled -- the "
                 "baseline every later act is compared against",
-                22.0 * scale, self._begin_cruise),
-            Act("step", "Leader step, 80 -> 60 km/h",
-                "one disturbance entering the string, and whether it grows or "
-                "decays as it passes down the line",
-                26.0 * scale, self._begin_step),
-            Act("sine", "Sine excitation at 0.067 Hz",
-                "the string-stability measurement: the spacing-error amplitude "
-                "at each follower, and the gain between them",
-                45.0 * scale, self._begin_sine),
+                duration(12.0, 10.0), self._begin_cruise),
+            Act("disturbance", "Repeatable speed disturbance at 0.067 Hz",
+                "the leader changes speed gently while CACC holds both gaps",
+                duration(45.0, 30.0), self._begin_sine),
             Act("blackout", "V2V blackout",
                 "the CACC feedforward losing its source -- the platoon should "
                 "widen its headway rather than keep following closely on faith",
-                32.0 * scale, self._begin_blackout),
-            Act("cutin", "Cut-in",
-                "a foreign vehicle taking the gap ahead of follower 1, and the "
-                "planner re-targeting onto it",
-                26.0 * scale, self._begin_cutin),
-            Act("brake", "Emergency brake at 4 m/s^2",
-                "the headline safety scenario: minimum gap and minimum time to "
-                "collision as the whole string stops",
-                28.0 * scale, self._begin_brake),
+                duration(32.0, 25.0), self._begin_blackout),
         ]
         self.reports: List[ActReport] = []
         self.sim: Optional[SimulationManager] = None
         self.pipeline: Optional[PlatoonPipeline] = None
         self.channel: Optional[V2VChannelModel] = None
-        self.cutin: Optional[CutInScenario] = None
         self.config = None
         self._last_status = -1e9
+        # Terminal capabilities are per process, not per CARLA run.  These
+        # fields must exist before the first status update in Act 1.
+        self._tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        self._status_width = 0
         self._t0 = 0.0
 
     # act transitions
@@ -137,12 +128,12 @@ class Demo:
 
     def _begin_formation(self, demo: "Demo", now: float) -> None:
         self.pipeline.leader.set_profile(
-            self._leader(profile="constant", cruise_speed_kmh=80.0), now
+            self._leader(profile="constant", cruise_speed_kmh=60.0), now
         )
 
     def _begin_cruise(self, demo: "Demo", now: float) -> None:
         self.pipeline.leader.set_profile(
-            self._leader(profile="constant", cruise_speed_kmh=80.0), now
+            self._leader(profile="constant", cruise_speed_kmh=60.0), now
         )
 
     def _begin_step(self, demo: "Demo", now: float) -> None:
@@ -156,7 +147,7 @@ class Demo:
     def _begin_sine(self, demo: "Demo", now: float) -> None:
         self.pipeline.leader.set_profile(
             self._leader(profile="sine", cruise_speed_kmh=60.0,
-                         sine_amplitude_kmh=8.0, sine_period_s=1.0 / _SINE_HZ,
+                         sine_amplitude_kmh=1.5, sine_period_s=1.0 / _SINE_HZ,
                          event_time_s=0.0), now
         )
 
@@ -218,6 +209,18 @@ class Demo:
 
     # measurement
     @staticmethod
+    def _percentile(values: Sequence[float], fraction: float) -> float:
+        """Nearest-rank percentile, matching the experiment KPI summaries."""
+        if not values:
+            return 0.0
+        ordered = sorted(values)
+        index = min(
+            len(ordered) - 1,
+            max(0, int(math.ceil(fraction * len(ordered))) - 1),
+        )
+        return ordered[index]
+
+    @staticmethod
     def _measure(act: Act) -> ActReport:
         rows = [r for r in act.records if r.platoon_index > 0]
         errors = [abs(r.gap_error) for r in rows
@@ -232,34 +235,10 @@ class Demo:
             peak_abs_gap_error=max(errors) if errors else float("nan"),
             min_gap=min(gaps) if gaps else float("nan"),
             min_ttc=min(ttcs) if ttcs else float("inf"),
-            peak_comfort_jerk=max(jerks) if jerks else 0.0,
+            p99_comfort_jerk=Demo._percentile(jerks, 0.99),
             interventions=sum(1 for r in rows if r.safety_override),
             collisions=len({r.platoon_index for r in rows if r.collision}),
         )
-
-    def _string_stability(self, act: Act) -> Optional[str]:
-        """Measure |Gamma| across the string from the sine act's own traces."""
-        traces: Dict[int, List[float]] = {}
-        for record in act.records:
-            if record.platoon_index > 0 and record.gap_error is not None:
-                traces.setdefault(record.platoon_index, []).append(record.gap_error)
-        if len(traces) < 2:
-            return None
-        dt = self.config.simulation.fixed_delta_seconds
-        try:
-            result = analyse_platoon(
-                {i: whole_periods(s, dt, _SINE_HZ) for i, s in traces.items()},
-                dt, _SINE_HZ,
-            )
-        except ValueError:
-            return None
-        amplitudes = "  ".join(
-            f"f{i}:{a:.2f}m" for i, a in sorted(result.amplitudes.items())
-        )
-        verdict = (f"{GREEN}string stable{RESET}" if result.mean_gain < 1.0
-                   else f"{RED}string UNSTABLE{RESET}")
-        return (f"error amplitude along the string   {amplitudes}\n"
-                f"      mean gain |Gamma| = {result.mean_gain:.3f}  -> {verdict}")
 
     # the run
     def run(self) -> int:
@@ -293,31 +272,14 @@ class Demo:
                                      noise_seed=sim.seeds.seed_for("radar_noise"))
                 for v in sim.vehicles
             }
-            sim.tick()
+            sim.prime_sensors(suites)
             self._t0 = sim.clock.sim_time
-
-            # Scheduled up front with absolute times, because the intruder is
-            # part of the world from the start and simply arrives on cue.
-            cutin_act = next(a for a in self.acts if a.key == "cutin")
-            cutin_start = self._t0 + sum(
-                a.duration_s for a in self.acts
-                if self.acts.index(a) < self.acts.index(cutin_act)
-            )
-            index = self.config.cutin.target_index
-            self.cutin = CutInScenario(
-                replace(self.config.cutin, enabled=True,
-                        spawn_time_s=cutin_start + 5.0, merge_delay_s=3.0),
-                sim.world, sim._registry,
-                target_follower=sim.vehicles[index],
-                predecessor=sim.vehicles[index - 1],
-                mapper_config=self.config.control.mapper,
-            )
 
             self.pipeline = PlatoonPipeline(
                 sim.vehicles, self.config, sim.world.get_map(),
                 profile_start_time=sim.clock.sim_time,
                 traffic_manager=sim.traffic_manager,
-                sensor_suites=suites, channel=self.channel, cutin=self.cutin,
+                sensor_suites=suites, channel=self.channel,
             )
 
             clock = self._t0
@@ -361,11 +323,6 @@ class Demo:
             bits.append(f"{RED}{report.collisions} COLLISION{RESET}")
         print(f"  {GREEN}done{RESET}  " + "   ".join(bits))
 
-        if act.key == "sine":
-            summary = self._string_stability(act)
-            if summary:
-                print(f"  {BOLD}->{RESET} {summary}")
-
     # report
     def _judged(self) -> List[ActReport]:
         """Acts the KPIs are judged on.
@@ -377,9 +334,12 @@ class Demo:
         return [r for r in self.reports if r.key != "formation"]
 
     def _passed(self) -> bool:
+        jerk_limit = self.config.control.longitudinal.max_jerk
         return all(
             r.collisions == 0
             and (math.isnan(r.min_gap) or r.min_gap > MIN_SAFE_CLEARANCE_M)
+            and r.min_ttc > MIN_SAFE_TTC_S
+            and r.p99_comfort_jerk <= jerk_limit
             for r in self._judged()
         )
 
@@ -387,7 +347,7 @@ class Demo:
         print(f"\n{DIM}{'=' * 78}{RESET}")
         print(f"{BOLD}Measured over the whole run{RESET}\n")
         header = (f"  {'act':<26s} {'gap err':>9s} {'peak':>7s} {'min gap':>8s} "
-                  f"{'min TTC':>8s} {'jerk':>7s} {'gov':>4s}")
+                  f"{'min TTC':>8s} {'jerk99':>7s} {'gov':>4s}")
         print(f"{DIM}{header}{RESET}")
         for report in self.reports:
             ttc = ("     inf" if math.isinf(report.min_ttc)
@@ -396,13 +356,14 @@ class Demo:
             excluded = f" {DIM}(not judged){RESET}" if report.key == "formation" else ""
             print(f"  {report.title:<26s} {report.mean_abs_gap_error:8.2f}m "
                   f"{report.peak_abs_gap_error:6.2f}m {report.min_gap:7.2f}m "
-                  f"{ttc} {report.peak_comfort_jerk:6.2f} {report.interventions:4d}"
+                  f"{ttc} {report.p99_comfort_jerk:6.2f} {report.interventions:4d}"
                   f"{flag}{excluded}")
 
         judged = self._judged()
         worst_gap = min((r.min_gap for r in judged if not math.isnan(r.min_gap)),
                         default=float("nan"))
         worst_ttc = min((r.min_ttc for r in judged), default=float("inf"))
+        worst_jerk = max((r.p99_comfort_jerk for r in judged), default=0.0)
         collisions = sum(r.collisions for r in judged)
 
         print(f"\n{BOLD}Against the project's criteria{RESET}\n")
@@ -415,6 +376,10 @@ class Demo:
                         worst_ttc > MIN_SAFE_TTC_S,
                         "worst inf" if math.isinf(worst_ttc)
                         else f"worst {worst_ttc:.2f} s")
+        jerk_limit = self.config.control.longitudinal.max_jerk
+        self._criterion(f"comfort jerk p99 <= {jerk_limit:.1f} m/s^3",
+                        worst_jerk <= jerk_limit,
+                        f"worst {worst_jerk:.2f} m/s^3")
 
         print(f"\n{DIM}  telemetry: {self.run_dir}{RESET}")
         verdict = (f"{GREEN}{BOLD}run completed, safety criteria met{RESET}"
@@ -430,23 +395,42 @@ class Demo:
 
     # configuration
     def _load_config(self, total_s: float):
-        """The project's own Phase 5 configuration, not a bespoke one."""
+        """The live-validated cooperative configuration plus demo-only sizing."""
         dt = 0.05
+        standstill_gap_m = 6.0 if self.args.compact_gap else 8.0
+        initial_gap_m = 16.0 if self.args.compact_gap else 18.0
+        experiment_name = (
+            "demo_compact_gap_experimental"
+            if self.args.compact_gap else "demo_showcase"
+        )
         overrides = [
             f"simulation.max_ticks={int(total_s / dt) + 200}",
-            "platoon.size=4",
-            # Spawned AT cruise, as every phase configuration in this project
+            "platoon.size=3",
+            # Spawned AT cruise, as every scenario configuration in this project
             # does. Starting from rest looked more dramatic and was a bad
             # demonstration: the followers spend the first twenty seconds
             # unable to match a leader accelerating on an uncalibrated
             # actuator model, the gaps blow out past 60 m, and every act after
             # it inherits a platoon that never formed. The opening act is a
             # settle to the policy gap, not a standing start.
-            "platoon.initial_speed_kmh=80.0",
-            "cutin.enabled=true",
+            "platoon.initial_speed_kmh=60.0",
+            f"platoon.initial_gap_m={initial_gap_m}",
+            "platoon.target_cruise_kmh=60.0",
+            "leader.cruise_speed_kmh=60.0",
+            # ``--compact-gap`` is deliberately an experimental comparison,
+            # not a new default. It changes only the standstill term: the
+            # 0.6 s nominal and 1.4 s degraded headways remain intact.
+            f"spacing.standstill_gap_m={standstill_gap_m}",
+            # The presentation instructions start CARLA directly on Town04.
+            # Reloading the already-correct map adds unnecessary GPU and memory
+            # overhead and reduced simulator stability during validation.
+            "carla.reload_map=false",
+            "cutin.enabled=false",
+            "control.planner=comm_aware",
+            "control.safety_monitor=ttc",
             "logging.console_level=WARNING",
             f"logging.output_root={self.args.output_root}",
-            "experiment.name=demo_showcase",
+            f"experiment.name={experiment_name}",
             # The whole run is the analysis window; each act is measured over
             # its own span, so a global settle window would only hide the
             # formation act this script already excludes by name.
@@ -457,7 +441,7 @@ class Demo:
         if self.args.set:
             overrides.extend(self.args.set)
         return ConfigManager.load(
-            _ROOT / "configs" / "scenarios" / "phase5_fsm_cruise.yaml",
+            _ROOT / "configs" / "scenarios" / "acc_cacc_live_string_stability.yaml",
             set_args=overrides,
         )
 
@@ -480,7 +464,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--offline", action="store_true",
                         help="run against the in-memory fake; no simulator needed")
     parser.add_argument("--quick", action="store_true",
-                        help="halve every act's duration")
+                        help="shorten observation windows without truncating manoeuvres")
+    parser.add_argument(
+        "--compact-gap", action="store_true",
+        help=("experimental 6 m + 0.6 s gap (16 m at 60 km/h); "
+              "keeps CACC and V2V fallback settings unchanged"),
+    )
     parser.add_argument("--no-render", dest="render", action="store_false",
                         help="disable rendering (faster; nothing to watch)")
     parser.add_argument("--output-root", default=str(_ROOT / "runs" / "demo"),

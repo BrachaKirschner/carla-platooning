@@ -92,6 +92,10 @@ class TickProfiler:
         self._last_tick_s = elapsed
         return elapsed
 
+    def cancel_tick(self) -> None:
+        """Discard an unfinished tick after an exception."""
+        self._tick_start = None
+
     @property
     def last_tick_seconds(self) -> float:
         """Duration of the most recently completed tick, for telemetry."""

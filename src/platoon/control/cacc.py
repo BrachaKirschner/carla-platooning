@@ -48,6 +48,10 @@ class CACCLongitudinalController:
         self._filtered_pred_accel: Optional[float] = None
         #: Previous total command, for the jerk limit on the combined output.
         self._last_command = 0.0
+        #: JOIN and ABORT are independent sensor-only following.  Keeping this
+        #: separate from link validity makes disengagement an explicit control
+        #: decision rather than pretending packets disappeared.
+        self._cooperation_enabled = True
 
     # interface
     def compute(
@@ -65,7 +69,7 @@ class CACCLongitudinalController:
         # estimate. Radar-derived predecessor acceleration does not exist, and
         # ground-truth acceleration would flatter the result, so gating on the
         # provenance flag is the only honest test.
-        target = self._kff_target if rel.valid_v2v else 0.0
+        target = self._kff_target if self._cooperation_enabled and rel.valid_v2v else 0.0
         self._ramp_gain(target, dt)
 
         feedback = self._pid.compute(ego, rel, decision, dt)
@@ -155,12 +159,17 @@ class CACCLongitudinalController:
     def set_headway(self, headway: float) -> None:
         self._pid.set_headway(headway)
 
+    def set_cooperation_enabled(self, enabled: bool) -> None:
+        """Enable CACC feedforward; disabling ramps cleanly to sensor-only ACC."""
+        self._cooperation_enabled = bool(enabled)
+
     def reset(self) -> None:
         self._pid.reset()
         self._kff_effective = 0.0
         self._ff_term = 0.0
         self._filtered_pred_accel = None
         self._last_command = 0.0
+        self._cooperation_enabled = True
         self._diagnostics = LongitudinalDiagnostics()
 
     def __repr__(self) -> str:  # pragma: no cover - diagnostic

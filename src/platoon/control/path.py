@@ -8,7 +8,7 @@ from typing import Any, Deque, List, Optional, Sequence, Tuple
 
 from platoon.config.schema import LateralConfig
 from platoon.simulation.carla_api import get_carla
-from platoon.core.types import EgoState
+from platoon.core.types import EgoState, V2VMessage
 from platoon.telemetry.console import get_logger
 from platoon.utils.geometry import normalise_angle, signed_lateral_offset
 
@@ -16,7 +16,7 @@ from platoon.utils.geometry import normalise_angle, signed_lateral_offset
 #: a continuation of this one.
 _MAX_STEP_RATIO = 2.5
 
-__all__ = ["PredecessorTrailPath", "LaneCentrePath", "PathPoint"]
+__all__ = ["CooperativePath", "PredecessorTrailPath", "LaneCentrePath", "PathPoint"]
 
 _log = get_logger(__name__)
 
@@ -24,7 +24,7 @@ PathPoint = Tuple[float, float]
 
 
 def _segment_lookahead(
-    points: Sequence[PathPoint], start_index: int, origin: PathPoint, distance: float
+        points: Sequence[PathPoint], start_index: int, origin: PathPoint, distance: float
 ) -> Optional[PathPoint]:
     """Point at arc length ``distance`` ahead of ``origin`` along the polyline.
 
@@ -110,7 +110,7 @@ class PredecessorTrailPath:
         return True
 
     def lookahead_point(
-        self, ego: EgoState, lookahead_distance: float
+            self, ego: EgoState, lookahead_distance: float
     ) -> Optional[PathPoint]:
         """Target point at ``lookahead_distance`` along the trail ahead of ego."""
         if len(self._points) < 2:
@@ -163,6 +163,81 @@ class PredecessorTrailPath:
         self._last_lateral_error = 0.0
 
 
+class CooperativePath:
+    """Predecessor trail received over V2V, with lane-centre fallback."""
+
+    def __init__(
+            self,
+            carla_map: Any,
+            config: LateralConfig,
+            predecessor_id: int,
+            timeout_s: float,
+    ) -> None:
+        self._trail = PredecessorTrailPath(config)
+        self._lane = LaneCentrePath(carla_map, config)
+        self._predecessor_id = predecessor_id
+        self._timeout = timeout_s
+        self._last_send_time: Optional[float] = None
+        self._using_trail = False
+
+    def update(self, messages: Sequence[V2VMessage]) -> None:
+        """Add newly delivered GNSS positions from the assigned predecessor."""
+        for message in sorted(messages, key=lambda item: item.t_send):
+            if message.sender_id != self._predecessor_id or not message.position_valid:
+                continue
+            if self._last_send_time is not None and message.t_send <= self._last_send_time:
+                continue
+            # Do not bridge a communication outage with one straight segment.
+            # On a bend that chord can cut across lanes. Rebuild from two fresh
+            # fixes while the lane centre remains the active path.
+            if (
+                    self._last_send_time is not None
+                    and message.t_send - self._last_send_time > self._timeout
+            ):
+                self._trail.reset()
+            self._trail.record(message.position)
+            self._last_send_time = message.t_send
+
+    def lookahead_point(
+            self, ego: EgoState, lookahead_distance: float
+    ) -> Optional[PathPoint]:
+        trail_fresh = (
+                self._trail.ready
+                and self._last_send_time is not None
+                and ego.t - self._last_send_time <= self._timeout
+        )
+        if trail_fresh:
+            point = self._trail.lookahead_point(ego, lookahead_distance)
+            if point is not None:
+                self._using_trail = True
+                return point
+        self._using_trail = False
+        return self._lane.lookahead_point(ego, lookahead_distance)
+
+    @property
+    def cross_track_error(self) -> float:
+        path = self._trail if self._using_trail else self._lane
+        return path.cross_track_error
+
+    @property
+    def length(self) -> int:
+        return self._trail.length
+
+    @property
+    def ready(self) -> bool:
+        return self._trail.ready or self._lane.ready
+
+    def reanchor(self, position: Sequence[float]) -> None:
+        if self._using_trail:
+            self._trail.reanchor(position)
+
+    def reset(self) -> None:
+        self._trail.reset()
+        self._lane.reset()
+        self._last_send_time = None
+        self._using_trail = False
+
+
 class LaneCentrePath:
     """Lane centreline ahead of the ego, re-queried every tick."""
 
@@ -176,7 +251,7 @@ class LaneCentrePath:
         self._route_index = 0
 
     def lookahead_point(
-        self, ego: EgoState, lookahead_distance: float
+            self, ego: EgoState, lookahead_distance: float
     ) -> Optional[PathPoint]:
         """Point on the lane centreline ``lookahead_distance`` ahead."""
         # Constructing the location is pure Python and must not be inside the try block.
@@ -272,7 +347,7 @@ class LaneCentrePath:
             same_lane = [
                 option for option in options
                 if option.road_id == current.road_id
-                and option.lane_id == current.lane_id
+                   and option.lane_id == current.lane_id
             ]
             candidates = same_lane or options
             heading = math.radians(current.transform.rotation.yaw)
@@ -290,12 +365,17 @@ class LaneCentrePath:
                 math.radians(chosen.transform.rotation.yaw) - heading
             ))
             forward = (
-                (chosen.transform.location.x - current.transform.location.x)
-                * math.cos(heading)
-                + (chosen.transform.location.y - current.transform.location.y)
-                * math.sin(heading)
+                    (chosen.transform.location.x - current.transform.location.x)
+                    * math.cos(heading)
+                    + (chosen.transform.location.y - current.transform.location.y)
+                    * math.sin(heading)
             )
-            if moved < 1e-3 or forward <= 0.0 or turn > math.radians(30.0):
+            if (
+                    moved < 1e-3
+                    or moved > step * _MAX_STEP_RATIO
+                    or forward <= 0.0
+                    or turn > math.radians(30.0)
+            ):
                 _log.warning(
                     "validated leader route ended after %.1f m "
                     "(continuous successor unavailable)", travelled,
@@ -327,7 +407,7 @@ class LaneCentrePath:
                 option for option in options
                 if math.hypot(option.transform.location.x - here.x,
                               option.transform.location.y - here.y)
-                <= step * _MAX_STEP_RATIO
+                   <= step * _MAX_STEP_RATIO
             ]
             if not adjacent:
                 # Every option is a lane hop. Stopping here is correct: the
@@ -339,7 +419,7 @@ class LaneCentrePath:
             same = [
                 option for option in adjacent
                 if option.road_id == current.road_id
-                and option.lane_id == current.lane_id
+                   and option.lane_id == current.lane_id
             ]
             pool = same or adjacent
             chosen = min(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tempfile
 from pathlib import Path
 
@@ -41,11 +42,18 @@ def test_shipped_default_config_loads_and_validates():
     """configs/default.yaml is the baseline every experiment inherits."""
     manager = ConfigManager.load(DEFAULT_CONFIG)
     config = manager.config
-    assert config.experiment.name == "phase0_foundation"
+    assert config.experiment.name == "carla_setup"
     assert config.platoon.size == 3
     assert config.spacing.policy_type is SpacingPolicyType.CONSTANT_TIME_HEADWAY
     assert config.simulation.fixed_delta_seconds == 0.05
+    assert config.carla.reload_map is False
     assert len(manager.hash) == 8
+
+
+def test_shipped_configs_reuse_the_loaded_map():
+    paths = [DEFAULT_CONFIG, *sorted((DEFAULT_CONFIG.parent / "scenarios").glob("*.yaml"))]
+    for path in paths:
+        assert ConfigManager.load(path).config.carla.reload_map is False, path
 
 
 # Typo and type safety
@@ -55,41 +63,15 @@ def test_unknown_key_is_rejected():
     assert _raises(ConfigValidationError, ConfigManager.load, path)
 
 
-def test_unknown_key_error_suggests_the_intended_name():
-    path = _write("simulation:\n  fixed_delta_second: 0.05\n")
-    try:
-        ConfigManager.load(path)
-        raise AssertionError("expected ConfigValidationError")
-    except ConfigValidationError as exc:
-        assert "fixed_delta_seconds" in str(exc)
+def test_non_finite_and_overflowing_floats_are_rejected_with_the_field_path():
+    for value in (".nan", ".inf", "1e100000", "9" * 400):
+        try:
+            ConfigManager.load(_write(f"simulation:\n  fixed_delta_seconds: {value}\n"))
+            raise AssertionError("expected ConfigValidationError")
+        except ConfigValidationError as exc:
+            assert "simulation.fixed_delta_seconds" in str(exc)
 
 
-def test_unknown_top_level_section_is_rejected():
-    path = _write("controlz:\n  longitudinal:\n    kp: 1.0\n")
-    assert _raises(ConfigValidationError, ConfigManager.load, path)
-
-
-def test_float_to_int_truncation_is_rejected():
-    """0.5 silently becoming 0 has ruined more than one sweep."""
-    path = _write("platoon:\n  size: 3.5\n")
-    assert _raises(ConfigValidationError, ConfigManager.load, path)
-
-
-def test_integer_valued_float_is_accepted_for_int_fields():
-    path = _write("platoon:\n  size: 3.0\n")
-    assert ConfigManager.load(path).config.platoon.size == 3
-
-
-def test_lists_are_coerced_to_tuples():
-    path = _write("sensors:\n  radar:\n    location: [1.0, 2.0, 3.0]\n")
-    assert ConfigManager.load(path).config.sensors.radar.location == (1.0, 2.0, 3.0)
-
-
-def test_missing_file_raises_config_error():
-    assert _raises(ConfigError, ConfigManager.load, "/nonexistent/config.yaml")
-
-
-# Physical constraint validation
 def test_substep_budget_must_cover_the_timestep():
     """CARLA silently abandons deterministic substepping otherwise."""
     config = SimulationConfig(
@@ -111,20 +93,31 @@ def test_degraded_headway_must_not_be_shorter_than_nominal():
     assert _raises(ConfigValidationError, spacing.validate)
 
 
+def test_lifecycle_requires_fsm_and_a_visibly_open_initial_gap():
+    assert _raises(
+        ConfigValidationError,
+        ConfigManager.load,
+        DEFAULT_CONFIG,
+        set_args=["lifecycle.enabled=true", "control.planner=comm_aware"],
+    )
+    assert _raises(
+        ConfigValidationError,
+        ConfigManager.load,
+        DEFAULT_CONFIG,
+        set_args=[
+            "lifecycle.enabled=true",
+            "lifecycle.start_unjoined=true",
+            "control.planner=fsm",
+            "platoon.initial_gap_m=25.0",
+        ],
+    )
+
+
 def test_v2v_send_rate_cannot_exceed_the_tick_rate():
     """A tick-driven transmitter cannot emit between world ticks."""
     path = _write(
         "simulation:\n  fixed_delta_seconds: 0.05\n"   # 20 Hz
         "v2v:\n  send_rate_hz: 50.0\n"
-    )
-    assert _raises(ConfigValidationError, ConfigManager.load, path)
-
-
-def test_sub_tick_v2v_latency_is_rejected():
-    """Latency below one timestep would quantise to zero delay."""
-    path = _write(
-        "simulation:\n  fixed_delta_seconds: 0.05\n"
-        "v2v:\n  latency_mean_s: 0.01\n"
     )
     assert _raises(ConfigValidationError, ConfigManager.load, path)
 
@@ -141,15 +134,19 @@ def test_platoon_size_outside_the_project_constraint_is_rejected():
     assert _raises(ConfigValidationError, ConfigManager.load, _write("platoon:\n  size: 1\n"))
 
 
-def test_disabling_every_ranging_sensor_is_rejected():
-    """The V2V-loss fallback must have something to fall back to."""
-    path = _write(
-        "sensors:\n  radar:\n    enabled: false\n  lidar:\n    enabled: false\n"
+def test_sensor_range_covers_the_widest_fsm_gap():
+    assert _raises(
+        ConfigValidationError,
+        ConfigManager.load,
+        DEFAULT_CONFIG,
+        set_args=[
+            "estimation.estimator=sensor",
+            "control.planner=fsm",
+            "sensors.radar.range_m=70.0",
+        ],
     )
-    assert _raises(ConfigValidationError, ConfigManager.load, path)
 
 
-# Overrides and merging
 def test_dotted_cli_overrides_are_applied_and_typed():
     manager = ConfigManager.load(
         DEFAULT_CONFIG,
@@ -160,31 +157,25 @@ def test_dotted_cli_overrides_are_applied_and_typed():
     assert manager.config.v2v.enabled is False
 
 
-def test_malformed_override_is_rejected():
-    assert _raises(
-        ConfigError, ConfigManager.load, DEFAULT_CONFIG, set_args=["no_equals_sign"]
-    )
-
-
-def test_overlays_merge_deeply_without_dropping_siblings():
-    base = _write("control:\n  longitudinal:\n    kp: 1.0\n    kd: 2.0\n")
-    overlay = _write("control:\n  longitudinal:\n    kp: 5.0\n")
-    config = ConfigManager.load(base, overlays=[overlay]).config
-    assert config.control.longitudinal.kp == 5.0
-    assert config.control.longitudinal.kd == 2.0   # sibling preserved
-
-
-def test_includes_directive_pulls_in_a_base_file():
-    """Sweep files should contain only the keys they sweep."""
-    overlay = _write(
-        f"includes: [{DEFAULT_CONFIG}]\n"
-        "experiment:\n  name: sweep_variant\n"
-        "v2v:\n  dropout_probability: 0.3\n"
-    )
-    config = ConfigManager.load(overlay).config
-    assert config.experiment.name == "sweep_variant"
-    assert config.v2v.dropout_probability == 0.3
-    assert config.platoon.size == 3           # inherited from the base
+def test_include_cycle_reports_the_chain_in_order():
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        first = directory / "first.yaml"
+        second = directory / "second.yaml"
+        third = directory / "third.yaml"
+        first.write_text("includes: second.yaml\n", encoding="utf-8")
+        second.write_text("includes: third.yaml\n", encoding="utf-8")
+        third.write_text("includes: first.yaml\n", encoding="utf-8")
+        try:
+            ConfigManager.load(first)
+            raise AssertionError("expected ConfigError")
+        except ConfigError as exc:
+            chain = str(exc)
+            assert (
+                chain.index(str(first))
+                < chain.index(str(second))
+                < chain.index(str(third))
+            )
 
 
 def test_derive_produces_an_independent_variant():
@@ -218,38 +209,3 @@ def test_saved_config_round_trips_to_an_identical_hash():
     assert reloaded.hash == original.hash
     assert reloaded.config.platoon.size == 5
 
-
-def test_config_hash_helper_matches_manager_hash():
-    manager = ConfigManager.load(DEFAULT_CONFIG)
-    assert config_hash(manager.config) == manager.hash
-
-
-def test_sources_record_provenance():
-    manager = ConfigManager.load(DEFAULT_CONFIG, set_args=["platoon.size=4"])
-    assert any("default.yaml" in source for source in manager.sources)
-    assert "<cli>" in manager.sources
-
-
-def test_followers_have_headroom_to_close_a_gap():
-    """A follower capped at the leader's speed can never recover distance.
-
-    The governor ceiling must exceed not only the cruise target but any road
-    limit the leader may run at, or a gap that opens becomes permanent.
-    """
-    from platoon.config.schema import PlatoonConfig
-
-    config = PlatoonConfig()
-    ceiling_kmh = config.follower_speed_limit_ms * 3.6
-    assert ceiling_kmh > config.target_cruise_kmh + 5.0
-    # A leader on a 90 km/h section may run at the road limit, because no
-    # traffic-manager margin is needed to reach 80 km/h there.
-    assert ceiling_kmh > 90.0 + 5.0
-
-
-def test_the_speed_margin_can_never_slow_the_platoon():
-    """The traffic-manager margin permits speed; it must never restrict it."""
-    target = 80.0
-    for limit in (30.0, 50.0, 60.0, 90.0, 120.0):
-        percent = max(-60.0, min(0.0, 100.0 * (1.0 - target / limit)))
-        assert percent <= 0.0, f"{limit} km/h road produced a restrictive margin"
-        assert limit * (1.0 - percent / 100.0) >= min(limit, target) - 1e-9

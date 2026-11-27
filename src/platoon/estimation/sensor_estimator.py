@@ -91,6 +91,23 @@ class GapFilter:
             self._p[other][index] -= k_other * row_index
             self._p[other][other] -= k_other * row_other
 
+    def update_range(self, gap: float) -> None:
+        """Correct range without treating radial Doppler as along-lane speed."""
+        if not self._initialised:
+            self.reinitialise(gap, 0.0)
+            return
+        innovation = gap - self._x[0]
+        s = self._p[0][0] + self._r_range
+        k_gap = self._p[0][0] / s
+        k_rate = self._p[1][0] / s
+        p00, p01 = self._p[0][0], self._p[0][1]
+        self._x[0] += k_gap * innovation
+        self._x[1] += k_rate * innovation
+        self._p[0][0] -= k_gap * p00
+        self._p[0][1] -= k_gap * p01
+        self._p[1][0] -= k_rate * p00
+        self._p[1][1] -= k_rate * p01
+
     def reinitialise(self, gap: float, range_rate: float) -> None:
         """Restart the filter, for a re-acquired or newly associated target."""
         self._initialised = False
@@ -120,7 +137,7 @@ class GapFilter:
 
 @dataclass(frozen=True, slots=True)
 class EstimatorDiagnostics:
-    """Per-tick estimator state, for telemetry and Phase 2 scoring."""
+    """Per-tick estimator state used by telemetry and sensor scoring."""
 
     associated: bool = False
     detections: int = 0
@@ -148,7 +165,10 @@ class SensorStateEstimator:
         sensor_mount_height: float = 2.8,
         perception_source: Optional[str] = None,
     ) -> None:
-        """Args: ego_vehicle: The :class:`~platoon.vehicles.vehicle.Vehicle`. sensors: The vehicle's :class:`~platoon.sensors.factory.SensorSuite`. config: Filter and association parameters. sensor_mount_x: Ranging sensor's mount offset ahead of the vehicle origin, m. sensor_range_noise_std: The sensor's MEASURED range noise, used for the clustering bias correction. Deliberately distinct from ``config.range_std``, which is the noise the filter assumes. sensor_mount_height: Height of the ranging sensor above the road, m. Read only when ``perception_source`` is "lidar", to convert each point's sensor-relative height into height above the road for the clutter gate. perception_source: "radar" or "lidar". Defaults to ``config.perception_source`` when not given explicitly.
+        """Build an estimator for the selected range sensor.
+
+        ``sensor_range_noise_std`` describes the sensor measurement. The
+        filter's assumed noise remains in ``config.range_std``.
         """
         self._ego = ego_vehicle
         self._sensors = sensors
@@ -162,7 +182,7 @@ class SensorStateEstimator:
             # return up to just beyond the front bumper; otherwise the nearest
             # in-lane cluster is the ego vehicle itself and produces a
             # negative bumper gap.
-            front_overhang = max(0.0, self._ego.extent_x - sensor_mount_x)
+            front_overhang = max(0.0, self._ego.front_overhang - sensor_mount_x)
             self._associator = LidarTargetAssociator(
                 lane_half_width=config.lane_half_width,
                 min_height_m=config.lidar_min_height_m,
@@ -172,6 +192,11 @@ class SensorStateEstimator:
                 gate_radius=config.track_gate_radius,
                 max_dropouts=config.max_dropout_ticks,
                 range_noise_std=sensor_range_noise_std,
+                # The 120k-point/s production cloud gives the truck rear
+                # face ample support.  Requiring four returns rejects the
+                # three-point road slabs seen on Town04's tight bend without
+                # needlessly discarding sparse but valid rear-face scans.
+                min_support=config.lidar_min_support,
             )
             # Lidar has no range-rate measurement: SensorStateEstimator gets
             # it by differencing successive range measurements itself (see
@@ -181,7 +206,11 @@ class SensorStateEstimator:
             # the larger of that and the configured value means a config that
             # under-states this can never make the filter over-trust a
             # differenced measurement.
-            derived_rate_std = math.sqrt(2.0) * sensor_range_noise_std / max(config.dt_hint, 1e-3)
+            derived_rate_std = (
+                math.sqrt(2.0)
+                * sensor_range_noise_std
+                / max(config.dt_hint, 1e-3)
+            )
             range_rate_std = max(config.range_rate_std, derived_rate_std)
         else:
             self._associator = RadarTargetAssociator(
@@ -200,7 +229,11 @@ class SensorStateEstimator:
             range_rate_std=range_rate_std,
         )
         self._last_measurement_time: Optional[float] = None
+        self._current_measurement_time: Optional[float] = None
+        self._last_scan_frame: Optional[int] = None
         self._last_raw_gap: Optional[float] = None
+        self._track_confirmation_pending = False
+        self._far_candidate_rejections = 0
         self._misses = 0
         self._diagnostics = EstimatorDiagnostics()
         self._ego_accel = 0.0
@@ -221,41 +254,110 @@ class SensorStateEstimator:
 
         result = self._associate(ego)
 
+        # A discontinuous cluster is only a candidate.  One matching scan is
+        # required before it can replace the controlled target.  Without this
+        # confirmation a single LiDAR road slab on a bend reinitialised the
+        # gap filter from about 20 m to 49 m and destabilised the controller.
+        accepted = bool(
+            result is not None
+            and result.target is not None
+            and result.continued
+        )
         if result is not None and result.target is not None:
+            measurement_time = (
+                self._current_measurement_time
+                if self._current_measurement_time is not None
+                else now
+            )
             gap = self._to_bumper_gap(result.target.longitudinal)
             if self._perception_source == "lidar":
-                # No range-rate field to read: differencing consecutive
-                # bumper gaps is the honest substitute (module docstring).
-                # Skipped on a fresh acquisition, where "previous" gap
-                # belongs to a different, possibly distant object and its
-                # difference from this one is not a rate at all.
-                range_rate = (
-                    (gap - self._last_raw_gap) / max(now - self._last_measurement_time, 1e-3)
-                    if result.continued
-                    and self._last_raw_gap is not None
-                    and self._last_measurement_time is not None
-                    else 0.0
-                )
+                # LiDAR has no Doppler channel.  The filter below estimates
+                # rate from successive range innovations; a one-scan finite
+                # difference is too noisy to initialise a new track safely.
+                range_rate = 0.0
             else:
                 range_rate = result.target.range_rate
-            if self._misses > self._cfg.max_dropout_ticks or not self._filter.initialised:
+            bearing = math.atan2(
+                result.target.lateral, result.target.longitudinal
+            )
+            range_only = (
+                # LiDAR has no Doppler channel.  Feeding a one-frame finite
+                # difference in as if it were an independent rate sensor
+                # amplifies centimetre-level range noise by 1/dt.  The
+                # constant-velocity filter infers rate correctly from its
+                # sequence of range innovations.
+                self._perception_source == "lidar"
+                or (
+                    self._perception_source == "radar"
+                    and (abs(self._yaw_rate) > 0.05 or abs(bearing) > 0.05)
+                )
+            )
+            far_lidar_candidate = bool(
+                self._perception_source == "lidar"
+                and not result.continued
+                and self._filter.initialised
+                and gap > self._filter.gap + self._cfg.track_gate_radius
+                and self._far_candidate_rejections
+                < 3 * self._cfg.max_dropout_ticks
+            )
+            if far_lidar_candidate:
+                # Do not let a bend-induced far road slab become the track
+                # reference on the next scan.  The confirmed filter continues
+                # predicting while each implausible candidate is discarded;
+                # the real rear face can therefore be reacquired immediately.
+                self._far_candidate_rejections += 1
+                self._track_confirmation_pending = False
+                self._associator.discard_candidate()
+            elif not result.continued:
+                # Keep predicting the confirmed track while this candidate is
+                # checked by the next scan.  This also gives a real cut-in a
+                # bounded one-frame (50 ms at 20 Hz) confirmation delay.
+                self._track_confirmation_pending = True
+                if not self._filter.initialised:
+                    self._filter.reset()
+            elif (
+                self._track_confirmation_pending
+                or self._misses > self._cfg.max_dropout_ticks
+                or not self._filter.initialised
+            ):
                 # A re-acquisition after a long gap is a new track, not a
                 # continuation: keeping the old covariance would make the
                 # filter distrust a perfectly good measurement.
                 self._filter.reinitialise(gap, range_rate)
+                self._track_confirmation_pending = False
+                self._far_candidate_rejections = 0
+            elif range_only:
+                # CARLA radar velocity is radial.  On a bend it contains the
+                # changing line-of-sight geometry and is not the derivative
+                # of the lane-centre gap regulated by the controller.
+                self._filter.update_range(gap)
+                self._far_candidate_rejections = 0
             else:
                 self._filter.update(gap, range_rate)
-            self._last_measurement_time = now
-            self._last_raw_gap = gap
-            self._misses = 0
+                self._far_candidate_rejections = 0
+            # Staleness describes receipt of sensor candidates, even while a
+            # discontinuous candidate is waiting for its confirmation scan.
+            self._last_measurement_time = measurement_time
+            if accepted:
+                self._last_raw_gap = gap
+                self._misses = 0
+            else:
+                self._misses += 1
             raw_gap = gap
-        else:
+        elif result is not None:
+            # A new scan arrived but contained no associated target.
             self._misses += 1
+            if self._misses > self._cfg.max_dropout_ticks:
+                self._filter.reset()
+            raw_gap = float("nan")
+        else:
+            # No new scan: prediction advances, but a cached callback must not
+            # be counted as an additional perception miss.
             raw_gap = float("nan")
 
         staleness = (
             0.0 if self._last_measurement_time is None
-            else now - self._last_measurement_time
+            else max(0.0, now - self._last_measurement_time)
         )
         has_track = (
             self._filter.initialised
@@ -275,7 +377,7 @@ class SensorStateEstimator:
                 total, after_clutter_stage = result.total_detections, result.after_clutter
 
         self._diagnostics = EstimatorDiagnostics(
-            associated=result is not None and result.target is not None,
+            associated=accepted,
             detections=total,
             after_clutter=after_clutter_stage,
             after_gating=result.after_gating if result else 0,
@@ -349,8 +451,10 @@ class SensorStateEstimator:
             return None
         if self._perception_source == "lidar":
             scan: Optional[LidarScan] = self._sensors.lidar_scan()
-            if scan is None:
+            if scan is None or scan.frame == self._last_scan_frame:
                 return None
+            self._last_scan_frame = scan.frame
+            self._current_measurement_time = scan.t
             return self._associator.associate(
                 scan.points,
                 ego_speed=ego.speed,
@@ -359,8 +463,10 @@ class SensorStateEstimator:
                 dt=self._cfg.dt_hint,
             )
         scan: Optional[RadarScan] = self._sensors.radar_scan()
-        if scan is None:
+        if scan is None or scan.frame == self._last_scan_frame:
             return None
+        self._last_scan_frame = scan.frame
+        self._current_measurement_time = scan.t
         radar = self._sensors.radar
         if radar is None:
             return None
@@ -375,7 +481,7 @@ class SensorStateEstimator:
 
     def _to_bumper_gap(self, longitudinal: float) -> float:
         """Convert a sensor-frame along-track distance to bumper clearance."""
-        front_overhang = self._ego.extent_x - self._mount_x
+        front_overhang = self._ego.front_overhang - self._mount_x
         return longitudinal - front_overhang
 
     # accessors
@@ -391,7 +497,11 @@ class SensorStateEstimator:
         self._associator.reset()
         self._filter.reset()
         self._last_measurement_time = None
+        self._current_measurement_time = None
+        self._last_scan_frame = None
         self._last_raw_gap = None
+        self._track_confirmation_pending = False
+        self._far_candidate_rejections = 0
         self._misses = 0
         self._diagnostics = EstimatorDiagnostics()
 

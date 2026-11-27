@@ -50,19 +50,25 @@ class CarlaConnection:
                 # get_server_version() is the cheapest call that forces an
                 # actual round trip; constructing a Client alone does not
                 # contact the server and would "succeed" against nothing.
-                self._server_version = str(client.get_server_version())
-                self._client_version = str(client.get_client_version())
-                self._backend = (
+                server_version = str(client.get_server_version())
+                client_version = str(client.get_client_version())
+                self._check_version(client_version, server_version)
+
+                backend = (
                     "live_carla" if getattr(carla, "__name__", "") == "carla"
                     else "offline_test_double"
                 )
                 self._client = client
+                self._server_version = server_version
+                self._client_version = client_version
+                self._backend = backend
                 _log.info(
                     "connected to CARLA %s:%d (server=%s, client=%s)",
                     cfg.host, cfg.port, self._server_version, self._client_version,
                 )
-                self._check_version()
                 return client
+            except CarlaVersionError:
+                raise
             except Exception as exc:  # CARLA raises RuntimeError for RPC errors
                 last_error = exc
                 if attempt < cfg.connect_retries:
@@ -75,26 +81,22 @@ class CarlaConnection:
 
         raise CarlaConnectionError(
             f"could not connect to CARLA at {cfg.host}:{cfg.port} after "
-            f"{cfg.connect_retries} attempts. Is the simulator running "
-            f"(./CarlaUE4.sh)? Last error: {last_error}"
-        )
+            f"{cfg.connect_retries} attempts. Is the simulator running? "
+            f"Last error: {last_error}"
+        ) from last_error
 
-    def _check_version(self) -> None:
-        """Compare client and server major.minor versions.
+    def _check_version(self, client_version: str, server_version: str) -> None:
+        """Require the client and server to report the same version.
 
         A mismatch usually presents as inexplicable attribute errors on
         blueprints or settings, which are very hard to diagnose from the
         symptom. Failing fast here saves hours.
         """
-        def major_minor(version: str) -> str:
-            parts = version.strip().split(".")
-            return ".".join(parts[:2]) if len(parts) >= 2 else version.strip()
-
-        if major_minor(self._client_version) == major_minor(self._server_version):
+        if client_version.strip() == server_version.strip():
             return
         message = (
-            f"CARLA version mismatch: client {self._client_version} vs "
-            f"server {self._server_version}. Blueprint and settings APIs differ "
+            f"CARLA version mismatch: client {client_version} vs "
+            f"server {server_version}. Blueprint and settings APIs differ "
             f"between versions; align the Python client with the simulator build."
         )
         if self._config.enforce_version_match:
@@ -103,7 +105,7 @@ class CarlaConnection:
 
     # world
     def load_world(self) -> Any:
-        """Load the configured map, or clean and reuse the loaded one."""
+        """Load the configured map, reusing it when reload is disabled."""
         if self._client is None:
             raise CarlaConnectionError("connect() must be called before load_world()")
 
@@ -115,13 +117,10 @@ class CarlaConnection:
             raise WorldSetupError(f"could not query the current world: {exc}") from exc
 
         wanted = cfg.map_name
-        already_loaded = wanted in current_map or current_map.endswith(wanted)
+        already_loaded = self._map_basename(current_map) == self._map_basename(wanted)
 
-        if already_loaded:
-            if cfg.reload_map:
-                self._clean_leaked_actors(current)
-            else:
-                _log.info("reusing already-loaded map %s", current_map)
+        if already_loaded and not cfg.reload_map:
+            _log.info("reusing already-loaded map %s", current_map)
             self._world = current
             return current
 
@@ -129,11 +128,18 @@ class CarlaConnection:
         delay = cfg.retry_backoff_s
         for attempt in range(1, cfg.connect_retries + 1):
             try:
-                _log.info(
-                    "loading map %s (current: %s, attempt %d/%d)",
-                    wanted, current_map, attempt, cfg.connect_retries,
-                )
-                self._world = self._client.load_world(wanted)
+                if already_loaded:
+                    _log.info(
+                        "reloading map %s (attempt %d/%d)",
+                        current_map, attempt, cfg.connect_retries,
+                    )
+                    self._world = self._client.reload_world()
+                else:
+                    _log.info(
+                        "loading map %s (current: %s, attempt %d/%d)",
+                        wanted, current_map, attempt, cfg.connect_retries,
+                    )
+                    self._world = self._client.load_world(wanted)
                 _log.info("map loaded: %s", self._world.get_map().name)
                 return self._world
             except Exception as exc:
@@ -153,32 +159,9 @@ class CarlaConnection:
         ) from last_error
 
     @staticmethod
-    def _clean_leaked_actors(world: Any) -> None:
-        """Destroy any vehicle/sensor actors surviving from a prior run.
-
-        Restricted to vehicle and sensor actors: those are the only actor
-        types this project ever spawns, so anything else (traffic lights,
-        signs, the spectator) is the map's own permanent furniture and must
-        not be touched.
-        """
-        leaked = [
-            a for a in world.get_actors()
-            if a.type_id.startswith("vehicle.") or a.type_id.startswith("sensor.")
-        ]
-        if not leaked:
-            _log.info("world already clean, no reload needed")
-            return
-        _log.warning(
-            "found %d leaked actor(s) from a prior run, destroying directly "
-            "instead of reloading the map: %s",
-            len(leaked), ", ".join(f"{a.type_id}#{a.id}" for a in leaked),
-        )
-        for actor in leaked:
-            try:
-                actor.destroy()
-            except Exception as exc:  # pragma: no cover - actor may already be gone
-                _log.warning("could not destroy leaked actor %s: %s", actor.type_id, exc)
-        world.tick() if world.get_settings().synchronous_mode else world.wait_for_tick()
+    def _map_basename(map_name: str) -> str:
+        """Return a map name without CARLA's package path."""
+        return map_name.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
 
     def _safe_available_maps(self) -> str:
         try:

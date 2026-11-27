@@ -5,11 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-# Re-exports are resolved lazily (PEP 562). Importing a submodule must not drag
-# in the whole package: eager re-exports here previously made `carla_api` --
-# a dependency-free leaf -- pull in the entire simulation stack, which created
-# an import cycle with `vehicles`. Lazy access removes that by construction and
-# keeps `from platoon.simulation import X` working unchanged.
+# Lazy exports keep leaf modules from importing the full simulation stack.
 _EXPORTS = {
     "CarlaConnection": "carla_client",
     "SimClock": "clock",
@@ -40,8 +36,14 @@ def __dir__() -> list[str]:
     return sorted(__all__)
 
 
-if TYPE_CHECKING:  # pragma: no cover - static analysers only
-    from platoon.simulation.carla_api import get_carla, is_carla_available, reset_carla_module, set_carla_module, using_carla_module
+if TYPE_CHECKING:  # pragma: no cover - static analyzers only
+    from platoon.simulation.carla_api import (
+        get_carla,
+        is_carla_available,
+        reset_carla_module,
+        set_carla_module,
+        using_carla_module,
+    )
     from platoon.simulation.carla_client import CarlaConnection
     from platoon.simulation.clock import SimClock
     from platoon.simulation.simulation_manager import SimulationManager

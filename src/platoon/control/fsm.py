@@ -34,6 +34,9 @@ class FSMContext:
     joined: bool = False
     #: Externally commanded platoon dissolution.
     abort_requested: bool = False
+    #: The independent safety governor is braking. Its transient range
+    #: residuals are not evidence that another vehicle entered the gap.
+    safety_override_active: bool = False
     #: Simulation time, so guards can reason about durations.
     now: float = 0.0
     #: Ego vehicle length, metres. Used to scale the cut-in threshold so it
@@ -43,7 +46,7 @@ class FSMContext:
 
 @dataclass(frozen=True, slots=True)
 class TransitionRecord:
-    """One state change, for the event log and the Phase 6 analysis."""
+    """One state change for the event log and experiment analysis."""
 
     t: float
     from_mode: BehaviorMode
@@ -72,20 +75,29 @@ class BehaviorStateMachine:
     Satisfies :class:`platoon.core.interfaces.BehaviorPlanner`.
     """
 
-    #: Per-mode targets. Kept as data rather than branches so the whole tactical
-    #: policy is readable in one place and a new mode cannot silently inherit
-    #: another's behaviour.
+    #: Spacing, speed and dwell settings for each mode.
     _SPECS: Dict[BehaviorMode, _StateSpec] = {
         # Approaching the platoon: a wide gap and a modest speed advantage,
         # because a vehicle that is not yet a member has no cooperative
         # information about the one ahead.
         BehaviorMode.JOIN: _StateSpec(
-            headway_scale=1.6, speed_scale=1.05, min_dwell_s=1.0
+            # Keep a modest non-cooperative margin while approaching.  The
+            # former 1.6x target was 24 m at 60 km/h, followed immediately by
+            # an 18 m cooperative target; that staged 6 m setpoint change
+            # excited the heavy-truck drivetrain and made formation depend on
+            # the phase at which weather changed.  A 1.2x envelope retains a
+            # safety margin without creating a second manoeuvre after JOIN.
+            headway_scale=1.2, min_dwell_s=1.0
         ),
         BehaviorMode.PLATOON_FOLLOW: _StateSpec(min_dwell_s=1.0),
         # Recovering an opened gap: same target, more speed authority.
-        BehaviorMode.GAP_CLOSING: _StateSpec(speed_scale=1.10, min_dwell_s=1.0),
-        # Deliberately opening: used when a cut-in is anticipated.
+        # A two-percent speed advantage closes ordinary formation errors
+        # without storing enough kinetic energy to overshoot the target.  The
+        # former ten-percent cap was 8 km/h at motorway speed; the Cola truck
+        # crossed the complete safe gap before its drivetrain responded to the
+        # braking command.
+        BehaviorMode.GAP_CLOSING: _StateSpec(speed_scale=1.02, min_dwell_s=1.0),
+        # Open the gap before a possible cut-in.
         BehaviorMode.GAP_OPENING: _StateSpec(
             headway_scale=1.5, speed_scale=0.95, min_dwell_s=2.0
         ),
@@ -95,14 +107,14 @@ class BehaviorStateMachine:
             headway_scale=1.8, gap_offset=4.0, speed_scale=0.90, min_dwell_s=3.0
         ),
         # Sensor-only following. The widened headway is what buys back the
-        # string stability the missing feedforward provided (PHASE4 §4).
+        # string stability previously provided by acceleration feedforward.
         BehaviorMode.DEGRADED: _StateSpec(min_dwell_s=1.0),
         BehaviorMode.EMERGENCY_BRAKE: _StateSpec(
             speed_scale=0.0, min_dwell_s=1.0, emergency=True
         ),
         # Platooning abandoned: revert to an ordinary large following distance.
         BehaviorMode.ABORT: _StateSpec(
-            headway_scale=2.5, gap_offset=10.0, min_dwell_s=5.0
+            min_dwell_s=5.0
         ),
         BehaviorMode.STANDSTILL: _StateSpec(speed_scale=0.0, min_dwell_s=1.0),
     }
@@ -119,6 +131,7 @@ class BehaviorStateMachine:
         self._platoon_cfg = platoon_config
         self._v2v_cfg = v2v_config
         self._target_speed = target_speed
+        self._initial_mode = initial_mode
 
         self._nominal = build_spacing_policy(spacing_config, degraded=False)
         self._degraded = build_spacing_policy(spacing_config, degraded=True)
@@ -130,9 +143,7 @@ class BehaviorStateMachine:
         self._headway = self._nominal.headway
         self._last_time: Optional[float] = None
         #: Consecutive ticks the link has been lost, for the DEGRADED guard.
-        # Shared mechanisms rather than three more hand-written instances.
-        # Each was originally written after measuring an oscillation it would
-        # have prevented; see platoon/utils/hysteresis.py.
+        # Dwell and hysteresis prevent rapid state changes.
         self._link_lost = DwellLatch(
             engage_after=v2v_config.degrade_after_s,
             release_after=v2v_config.recover_after_s,
@@ -202,12 +213,7 @@ class BehaviorStateMachine:
         if self._cutin_detected(rel, context):
             return BehaviorMode.CUTIN_RESPONSE, "foreign vehicle in the gap"
 
-        # 5. No target at all. A momentary dropout must NOT dissolve the
-        #    platoon -- the estimator already coasts through gaps of up to
-        #    max_dropout_ticks, so a loss that reaches here has persisted past
-        #    that. Requiring it to persist further still avoids ABORT churn
-        #    during a hard brake, when the target legitimately leaves the
-        #    radar's field of view for a few frames.
+        # 5. Abort only after a sustained target loss.
         if self._no_target.update(not rel.has_target, context.now):
             return BehaviorMode.ABORT, "no target tracked"
         if not rel.has_target:
@@ -217,13 +223,13 @@ class BehaviorStateMachine:
         if self._link_lost_for(self._v2v_cfg.degrade_after_s):
             return BehaviorMode.DEGRADED, f"V2V {comm.quality}"
 
-        # 7. Gap recovery. Only once the vehicle is a member; before that a
-        #    large gap means it is still joining.
+        # 7. Complete JOIN after the wider formation gap has settled.
         target_gap = self._target_gap_for(BehaviorMode.PLATOON_FOLLOW, ego.speed)
         if not context.joined:
-            if rel.gap > target_gap * 1.5:
+            join_gap = self._target_gap_for(BehaviorMode.JOIN, ego.speed)
+            if abs(rel.gap - join_gap) > 2.0 or abs(rel.range_rate) > 0.75:
                 return BehaviorMode.JOIN, "approaching the platoon"
-            return BehaviorMode.PLATOON_FOLLOW, "spacing reached"
+            return BehaviorMode.PLATOON_FOLLOW, "stable formation spacing reached"
 
         # Hysteresis, for the third time in this machine and for the same
         # reason: a single threshold on a quantity the state itself acts to
@@ -241,6 +247,8 @@ class BehaviorStateMachine:
 
     def _cutin_detected(self, rel: RelativeState, context: FSMContext) -> bool:
         """Whether a foreign vehicle has taken the gap."""
+        if context.safety_override_active:
+            return False
         if context.target_changed:
             return True
         # The threshold scales with the vehicle, because what it detects is
@@ -295,19 +303,25 @@ class BehaviorStateMachine:
     def _target_gap_for(self, mode: BehaviorMode, speed: float) -> float:
         """Desired gap in a given mode, at a given speed."""
         spec = self._SPECS[mode]
-        base = self._degraded if mode is BehaviorMode.DEGRADED else self._nominal
-        headway = base.headway * spec.headway_scale
+        headway = self._target_headway(mode)
         gap = self._spacing_cfg.standstill_gap_m + spec.gap_offset + headway * max(
             speed, 0.0
         )
         return min(max(gap, self._spacing_cfg.min_gap_m), self._spacing_cfg.max_gap_m)
 
+    def _target_headway(self, mode: BehaviorMode) -> float:
+        """Headway for a mode, including independent driving after ABORT."""
+        if mode is BehaviorMode.ABORT:
+            return self._spacing_cfg.independent_time_headway_s
+        spec = self._SPECS[mode]
+        base = self._degraded if mode is BehaviorMode.DEGRADED else self._nominal
+        return base.headway * spec.headway_scale
+
     def _build_decision(
         self, ego: EgoState, rel: RelativeState, dt: float, reason: str
     ) -> Decision:
         spec = self._SPECS[self._mode]
-        base = self._degraded if self._mode is BehaviorMode.DEGRADED else self._nominal
-        target_headway = base.headway * spec.headway_scale
+        target_headway = self._target_headway(self._mode)
 
         # Ramp the TARGET GAP itself, not the headway.
         #
@@ -346,11 +360,30 @@ class BehaviorStateMachine:
         else:
             self._headway = target_headway
 
+        target_speed = self._target_speed * spec.speed_scale
+        cruise_speed = self._platoon_cfg.target_cruise_kmh / 3.6
+        if self._mode is BehaviorMode.JOIN:
+            # Formation needs only a small, bounded closing speed.  Scaling the
+            # follower's 90 km/h recovery limit produced a 97 km/h approach to
+            # an 80 km/h leader, too fast for a comfortable gap controller to
+            # arrest.  One metre per second closes a 10 m formation gap in
+            # roughly ten seconds while leaving useful braking margin.
+            target_speed = min(self._target_speed, cruise_speed + 1.0)
+        elif self._mode is BehaviorMode.ABORT:
+            # With no tracked target, gap control cannot restrain the vehicle,
+            # so use ordinary cruise speed. With radar, allow only a 1 m/s
+            # catch-up margin. The full 90 km/h follower cap closed a 10 m
+            # residual too aggressively for ordinary sensor-only ACC.
+            target_speed = min(
+                target_speed,
+                cruise_speed + (1.0 if rel.has_target else 0.0),
+            )
+
         return Decision(
             t=ego.t,
             mode=self._mode,
             target_gap=target_gap,
-            target_speed=self._target_speed * spec.speed_scale,
+            target_speed=target_speed,
             emergency=spec.emergency,
             reason=f"{self._mode}:{reason}",
         )
@@ -366,7 +399,7 @@ class BehaviorStateMachine:
 
     @property
     def degraded(self) -> bool:
-        """Compatibility with the Phase 3 planner's telemetry field."""
+        """Compatibility with the communication-aware planner's telemetry field."""
         return self._mode is BehaviorMode.DEGRADED
 
     @property
@@ -401,7 +434,7 @@ class BehaviorStateMachine:
         self._headway = headway
 
     def reset(self) -> None:
-        self._mode = BehaviorMode.PLATOON_FOLLOW
+        self._mode = self._initial_mode
         self._entered_at = None
         self._transitions.clear()
         self._headway = self._nominal.headway

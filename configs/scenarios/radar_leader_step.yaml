@@ -1,0 +1,29 @@
+# Radar disturbance response on measured state.
+# The transient is where estimator lag actually costs something: a filter that
+# looks excellent in steady cruise can still add enough delay to matter here.
+
+includes: [radar_steady_cruise.yaml]
+
+experiment:
+  name: radar_leader_step
+  description: >-
+    Leader steps 80 -> 60 km/h with radar-driven estimation. Quantifies the
+    peak-gap-error penalty that perception imposes relative to ground-truth control.
+  scenario: leader_step
+  tags: [sensor_experiments, perception, disturbance]
+
+leader:
+  profile: step
+  cruise_speed_kmh: 80.0
+  event_time_s: 25.0
+  step_speed_kmh: 60.0
+
+simulation:
+  # Twenty seconds after the step is enough to observe recovery.  A longer run
+  # reaches Town04's tight bend and turns this perception test into a cornering
+  # test, where the predecessor can leave the radar's narrow field of view.
+  max_ticks: 800
+
+control:
+  longitudinal:
+    jerk_command_fraction: 0.95

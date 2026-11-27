@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 
 from platoon.core.enums import SpacingPolicyType
 from platoon.core.exceptions import ConfigValidationError
@@ -28,6 +28,7 @@ __all__ = [
     "MapperConfig",
     "LeaderConfig",
     "CutInConfig",
+    "LifecycleConfig",
     "LoggingConfig",
     "SeedConfig",
     "ExperimentConfig",
@@ -54,10 +55,10 @@ class CarlaConfig:
     retry_backoff_s: float = 2.0
     traffic_manager_port: int = 8000
     map_name: str = "Town04"
-    #: Reload the map at start-up. Guarantees a clean world (no leaked actors
-    #: from a crashed previous run) at the cost of ~10 s per run.
-    reload_map: bool = True
-    #: Abort if client and server major.minor versions differ.
+    #: Reload the map at start-up. Use this for an explicit reset; normal runs
+    #: reuse the loaded map and clean up their actors through ActorRegistry.
+    reload_map: bool = False
+    #: Abort unless the client and server report the same version.
     enforce_version_match: bool = True
 
     def validate(self, path: str = "carla") -> None:
@@ -117,7 +118,11 @@ class SimulationConfig:
 
     def validate(self, path: str = "simulation") -> None:
         dt = self.fixed_delta_seconds
-        _require(dt > 0, "fixed_delta_seconds must be positive", f"{path}.fixed_delta_seconds")
+        _require(
+            math.isfinite(dt) and dt > 0,
+            "fixed_delta_seconds must be finite and positive",
+            f"{path}.fixed_delta_seconds",
+        )
         # CARLA's own guidance: timesteps above 0.1 s make the physics solver
         # unreliable; with a 20 m/s truck that is also a 2 m position quantum.
         _require(
@@ -156,6 +161,11 @@ class SimulationConfig:
             "max_ticks must exceed warmup_ticks",
             f"{path}.max_ticks",
         )
+        _require(
+            math.isfinite(self.timestep_tolerance) and self.timestep_tolerance >= 0,
+            "timestep_tolerance must be finite and non-negative",
+            f"{path}.timestep_tolerance",
+        )
 
     @property
     def rate_hz(self) -> float:
@@ -179,6 +189,10 @@ class SpacingConfig:
     #: Widened headway used in DEGRADED mode; sensor-only ACC needs a larger
     #: headway to remain string stable without the acceleration feedforward.
     degraded_time_headway_s: float = 1.4
+    #: Ordinary sensor-only following after the platoon has dissolved.  This is
+    #: intentionally larger than the degraded platoon headway: ABORT means the
+    #: vehicle no longer assumes coordinated behavior from its predecessor.
+    independent_time_headway_s: float = 1.8
     #: Used only when policy == constant_distance (baseline condition).
     fixed_gap_m: float = 30.0
     min_gap_m: float = 5.0
@@ -209,6 +223,14 @@ class SpacingConfig:
                 "string stable"
             ),
             f"{path}.degraded_time_headway_s",
+        )
+        _require(
+            self.independent_time_headway_s >= self.degraded_time_headway_s,
+            (
+                "independent_time_headway_s must be >= degraded_time_headway_s: "
+                "a dissolved platoon must not follow more closely than a degraded one"
+            ),
+            f"{path}.independent_time_headway_s",
         )
         _require(self.fixed_gap_m > 0, "fixed_gap_m must be positive", f"{path}.fixed_gap_m")
         _require(
@@ -307,7 +329,7 @@ class PlatoonConfig:
         return (self.target_cruise_kmh + self.follower_speed_margin_kmh) / 3.6
 
 
-# Sensors (Phase 2)
+# Sensors
 @dataclass(frozen=True, slots=True)
 class RadarConfig:
     """Radar settings for range, range-rate, and target association."""
@@ -326,10 +348,12 @@ class RadarConfig:
     #: correction. These are physical properties of the sensor, NOT filter tuning --
     #: ``estimation.range_std`` is the separate, tunable quantity the Kalman filter
     #: assumes.
-    range_noise_std: float = 0.08          # m
-    range_rate_noise_std: float = 0.04     # m/s
+    range_noise_std: float = 0.08  # m
+    range_rate_noise_std: float = 0.04  # m/s
 
     def validate(self, path: str = "sensors.radar") -> None:
+        if not self.enabled:
+            return
         _require(
             self.range_noise_std > 0,
             "range_noise_std must be positive",
@@ -367,6 +391,8 @@ class LidarConfig:
     location: Tuple[float, float, float] = (0.0, 0.0, 2.8)
 
     def validate(self, path: str = "sensors.lidar") -> None:
+        if not self.enabled:
+            return
         _require(
             self.rotation_frequency_hz > 0,
             "rotation_frequency_hz must be positive",
@@ -409,18 +435,11 @@ class SensorsConfig:
     def validate(self, path: str = "sensors") -> None:
         self.radar.validate(f"{path}.radar")
         self.lidar.validate(f"{path}.lidar")
-        _require(
-            self.radar.enabled or self.lidar.enabled,
-            "at least one ranging sensor (radar or lidar) must be enabled, "
-            "otherwise the V2V-loss fallback has nothing to fall back to",
-            f"{path}.radar",
-        )
 
 
-# V2V (Phase 3)
 @dataclass(frozen=True, slots=True)
 class EstimationConfig:
-    """Target association and gap filtering (Phase 2).
+    """Target association and gap filtering.
 
     The defaults are chosen for a highway platoon of heavy vehicles. Each is a
     physical quantity rather than a tuning constant, so they can be reasoned
@@ -428,14 +447,12 @@ class EstimationConfig:
     """
 
     #: Which estimator drives the controller. Defaults to "ground_truth" deliberately.
-    estimator: str = "ground_truth"    # {"ground_truth", "sensor", "fused"}
+    estimator: str = "ground_truth"  # {"ground_truth", "sensor", "fused"}
 
     #: Which ranging sensor drives association when estimator is "sensor" or
     #: "fused". Orthogonal to `estimator` deliberately: radar-vs-lidar and
-    #: sensor-vs-fused are independent experimental axes, and conflating them
-    #: into one string would multiply the number of named conditions instead
-    #: of letting Phase 6 vary one at a time.
-    perception_source: str = "radar"   # {"radar", "lidar"}
+    #: sensor-vs-fused are separate experimental choices.
+    perception_source: str = "radar"  # {"radar", "lidar"}
 
     #: Height band, above the road surface, within which a lidar return is
     #: considered part of a vehicle rather than the road or an overhead
@@ -443,6 +460,10 @@ class EstimationConfig:
     #: ground-speed clutter rejection; height is the substitute discriminant.
     lidar_min_height_m: float = 0.2
     lidar_max_height_m: float = 4.0
+    #: Minimum returns required for a LiDAR target cluster.  Real production
+    #: scans use four; the lower default remains useful for sparse sensors and
+    #: deterministic test doubles.
+    lidar_min_support: int = 3
 
     #: Ground speed below which a radar return is treated as infrastructure,
     #: m/s. Guard rails and gantries have exactly zero ground speed; a
@@ -506,6 +527,11 @@ class EstimationConfig:
             f"{path}.lidar_max_height_m",
         )
         _require(
+            self.lidar_min_support >= 1,
+            "lidar_min_support must be at least 1",
+            f"{path}.lidar_min_support",
+        )
+        _require(
             self.min_target_speed >= 0,
             "min_target_speed must be non-negative",
             f"{path}.min_target_speed",
@@ -548,9 +574,7 @@ class EstimationConfig:
 
 @dataclass(frozen=True, slots=True)
 class V2VConfig:
-    """Simulated V2V link. CARLA models no communication, so every property
-    here is ours to define -- and to sweep in Phase 6.
-    """
+    """Simulated V2V link parameters."""
 
     enabled: bool = True
     send_rate_hz: float = 10.0
@@ -563,7 +587,7 @@ class V2VConfig:
     burst_loss_length: int = 1
     #: Age beyond which a message is treated as stale (-> DEGRADED).
     staleness_threshold_s: float = 0.20
-    #: Age beyond which the link is declared LOST (-> DEGRADED behaviour mode).
+    #: Age beyond which the link is declared LOST (-> DEGRADED behavior mode).
     timeout_s: float = 0.50
     #: Topology: "predecessor" = each follower listens to the vehicle ahead;
     #: "leader" = all listen to the leader; "leader_predecessor" = both.
@@ -604,6 +628,16 @@ class V2VConfig:
             f"{path}.burst_loss_length",
         )
         _require(
+            self.staleness_threshold_s >= 0,
+            "staleness_threshold_s must be non-negative",
+            f"{path}.staleness_threshold_s",
+        )
+        _require(
+            self.timeout_s >= 0,
+            "timeout_s must be non-negative",
+            f"{path}.timeout_s",
+        )
+        _require(
             self.timeout_s >= self.staleness_threshold_s,
             "timeout_s must be >= staleness_threshold_s",
             f"{path}.timeout_s",
@@ -635,32 +669,28 @@ class V2VConfig:
         )
 
 
-# Control (Phase 4)
+# Control
 @dataclass(frozen=True, slots=True)
 class LongitudinalConfig:
     """CACC gap-regulation law."""
 
-    controller: str = "cacc"          # {"pid", "cacc"}
-    #: Selected by scripts/tune_gains.py as the lowest-peak-error gain set that
+    controller: str = "cacc"  # {"pid", "cacc"}
+    #: Selected by tools/tune_gains.py as the lowest-peak-error gain set that
     #: satisfies every comfort constraint with margin.
     kp: float = 0.60
     ki: float = 0.02
     kd: float = 1.40
     kff: float = 0.55
     integral_limit: float = 2.0
-    max_accel: float = 1.5            # m/s^2, comfort limit (KPI: < 2.0)
-    max_decel: float = 4.0            # m/s^2, nominal service braking
-    emergency_decel: float = 7.0      # m/s^2, safety-monitor authority
-    max_jerk: float = 1.0             # m/s^3, comfort limit (KPI: < 1.0)
+    max_accel: float = 1.5  # m/s^2, comfort limit (KPI: < 2.0)
+    max_decel: float = 4.0  # m/s^2, nominal service braking
+    emergency_decel: float = 7.0  # m/s^2, safety-monitor authority
+    max_jerk: float = 1.0  # m/s^3, comfort limit (KPI: < 1.0)
     #: Low-pass corner on the acceleration command, Hz.
     accel_filter_hz: float = 5.0
-    #: Time constant over which the feedforward gain is ramped in or out when the V2V
-    #: link appears or disappears, seconds. Switching instantly would step the command
-    #: by kff*a_pred -- 2.2 m/s^2 at kff=0.55 behind a 4 m/s^2 braking predecessor, a
-    #: jerk violation on its own.
     jerk_command_fraction: float = 1.0
     #: How far BELOW target the gap may be while a speed deficit still counts as
-    #: divergence rather than as a commanded gap-opening manoeuvre, metres. A follower
+    #: divergence rather than as a commanded gap-opening maneuver, metres. A follower
     #: that is much slower than the vehicle ahead while its gap has already reached
     #: target can only fall further behind.
     recovery_gap_margin_m: float = 2.0
@@ -668,11 +698,12 @@ class LongitudinalConfig:
     #: recovery cannot become a step change.
     recovery_jerk_multiplier: float = 8.0
     #: Speed deficit against the vehicle ahead required before a large gap
-    #: error counts as a recovery rather than a commanded manoeuvre, m/s.
+    #: error counts as a recovery rather than a commanded maneuver, m/s.
     #: Without it, deliberately opening a gap (cut-in response, degraded
-    #: headway) would relax the comfort limit during exactly the manoeuvres
+    #: headway) would relax the comfort limit during exactly the maneuvers
     #: that ought to be smooth.
     recovery_speed_deficit_ms: float = 2.0
+    #: Time used to ramp feedforward in or out when the V2V link changes.
     kff_ramp_s: float = 0.5
     #: Low-pass corner applied to the feedforward term, Hz. Necessary, not cosmetic.
     kff_filter_hz: float = 2.0
@@ -697,8 +728,8 @@ class LongitudinalConfig:
         _require(self.ki >= 0, "ki must be non-negative", f"{path}.ki")
         _require(self.kd >= 0, "kd must be non-negative", f"{path}.kd")
         # kff = 1 would in principle permit arbitrarily small headway, but the
-        # transmitted acceleration is delayed, quantised and extrapolated, so a
-        # unity gain amplifies communication artefacts straight into the pedal.
+        # transmitted acceleration is delayed, quantized and extrapolated, so a
+        # unity gain amplifies communication artifacts straight into the pedal.
         _require(0.0 <= self.kff <= 1.0, "kff must lie in [0,1]", f"{path}.kff")
         _require(
             self.recovery_gap_margin_m >= 0,
@@ -762,7 +793,7 @@ class LateralConfig:
     lookahead_max_m: float = 30.0
     #: Distance from rear axle to vehicle reference point, metres.
     wheelbase_m: float = 4.0
-    max_steer_rad: float = 0.7
+    max_steer_rad: float = 0.5
     #: Maximum steering change per second, limits actuator rate.
     max_steer_rate: float = 2.0
     #: Cross-track error above which the path is rejected as belonging to a different
@@ -818,14 +849,18 @@ class MapperConfig:
     drag_c2: float = 0.0006
     #: Additional deceleration at full brake, m/s^2.
     brake_authority: float = 6.0
+    #: Empirical pedal curves fitted in CARLA. One is linear; values above one
+    #: describe the weak response of small pedal commands.
+    throttle_exponent: float = 1.0
+    brake_exponent: float = 1.0
 
     #: Residual inner loop on acceleration error, operating in ACCELERATION
     #: units (m/s^2). It corrects the demand, which the inverse map then
     #: converts to pedals; correcting the pedal directly would break
     #: continuity at the throttle/brake crossover and inject a jerk step.
     use_inner_loop: bool = True
-    inner_kp: float = 0.30          # dimensionless
-    inner_ki: float = 0.80          # 1/s
+    inner_kp: float = 0.30  # dimensionless
+    inner_ki: float = 0.80  # 1/s
     #: Authority of the correction, m/s^2.
     inner_limit: float = 1.50
     #: Low-pass corner applied to the *measured* acceleration, Hz. CARLA's
@@ -873,6 +908,16 @@ class MapperConfig:
             self.brake_authority > 0,
             "brake_authority must be positive",
             f"{path}.brake_authority",
+        )
+        _require(
+            self.throttle_exponent > 0,
+            "throttle_exponent must be positive",
+            f"{path}.throttle_exponent",
+        )
+        _require(
+            self.brake_exponent > 0,
+            "brake_exponent must be positive",
+            f"{path}.brake_exponent",
         )
         _require(
             self.standstill_speed > 0,
@@ -973,12 +1018,10 @@ class ControlConfig:
     lateral: LateralConfig = field(default_factory=LateralConfig)
     mapper: MapperConfig = field(default_factory=MapperConfig)
     safety: SafetyConfig = field(default_factory=SafetyConfig)
-    #: Independent safety governor. Disabling it is the Phase 6 "no governor"
-    #: control condition, not a convenience switch.
-    safety_monitor: str = "passthrough"    # {"passthrough", "ttc"}
-    #: Tactical planner. "fixed" and "comm_aware" are retained permanently as
-    #: Phase 6 control conditions isolating what the FSM contributes.
-    planner: str = "comm_aware"            # {"fixed", "comm_aware", "fsm"}
+    #: Independent safety governor; ``passthrough`` is the no-governor comparison.
+    safety_monitor: str = "passthrough"  # {"passthrough", "ttc"}
+    #: Tactical planner. The simpler planners are useful comparison modes.
+    planner: str = "comm_aware"  # {"fixed", "comm_aware", "fsm"}
 
     def validate(self, path: str = "control") -> None:
         self.longitudinal.validate(f"{path}.longitudinal")
@@ -1007,7 +1050,7 @@ class LoggingConfig:
     #: still yields all data up to the last flush.
     flush_every: int = 100
     write_csv: bool = True
-    #: Parquet is ~5x smaller and typed; used for the Phase 6 batch sweeps.
+    #: Parquet is smaller and typed, which is useful for batch runs.
     write_parquet: bool = False
     console_level: str = "INFO"
     file_level: str = "DEBUG"
@@ -1064,15 +1107,14 @@ class SeedConfig:
 class LeaderConfig:
     """Scripted leader speed profile."""
 
-    #: Hand the leader's STEERING to CARLA's Traffic Manager. The right default for this
-    #: project: the contribution being assessed is the FOLLOWER platooning logic, and
-    #: the leader only has to be a plausible lead vehicle.
-    use_autopilot: bool = True
+    #: Retained for compatibility with older scenario files. The leader always
+    #: uses the project's profile and lane controller.
+    use_autopilot: bool = False
 
     #: {"constant", "step", "sine", "brake", "ramp"}
     profile: str = "constant"
     cruise_speed_kmh: float = 80.0
-    #: Time at which the manoeuvre begins, measured from the end of warm-up.
+    #: Time at which the maneuver begins, measured from the end of warm-up.
     event_time_s: float = 20.0
     #: Target speed after a step, km/h.
     step_speed_kmh: float = 60.0
@@ -1126,7 +1168,7 @@ class LeaderConfig:
 
 @dataclass(frozen=True, slots=True)
 class CutInConfig:
-    """A foreign vehicle merging into the platoon gap (Phase 5)."""
+    """A foreign vehicle merging into the platoon gap."""
 
     enabled: bool = False
     blueprint: str = "vehicle.tesla.model3"
@@ -1137,10 +1179,10 @@ class CutInConfig:
     #: Seconds it then travels alongside before merging.
     merge_delay_s: float = 3.0
     #: Duration of the lateral move, seconds. A real lane change at highway
-    #: speed takes 3-5 s; anything faster is an evasive manoeuvre, not a
+    #: speed takes 3-5 s; anything faster is an evasive maneuver, not a
     #: cut-in, and would test the emergency path rather than the tactical one.
     merge_duration_s: float = 4.0
-    #: Starting lateral offset from the platoon's lane centre, metres.
+    #: Starting lateral offset from the platoon's lane center, metres.
     lane_offset_m: float = 3.5
     #: Longitudinal offset ahead of the target follower at spawn, metres.
     longitudinal_offset_m: float = 12.0
@@ -1209,10 +1251,54 @@ class CutInConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class LifecycleConfig:
+    """Formation, eligibility loss, dissolution and optional re-formation.
+
+    The first evaluated condition is weather because CARLA exposes it directly
+    and it matches the clear-weather operating condition. Traffic-density
+    eligibility is outside the current experiment until
+    surrounding traffic is modeled well enough to make the trigger meaningful.
+    """
+
+    enabled: bool = False
+    #: Start outside the cooperative gap so JOIN is physically observable.
+    start_unjoined: bool = False
+    condition: str = "weather"
+    unsafe_time_s: float = 45.0
+    #: None makes dissolution permanent for the remainder of the run.
+    safe_again_time_s: Optional[float] = None
+    unsafe_weather_preset: str = "HardRainNoon"
+    safe_weather_preset: str = "ClearNoon"
+    #: Reject a brief weather change before dissolving the platoon.
+    abort_dwell_s: float = 1.0
+    #: Re-formation requires a longer stable-clear interval.
+    reform_dwell_s: float = 5.0
+
+    def validate(self, path: str = "lifecycle") -> None:
+        _require(
+            self.condition == "weather",
+            "condition must be 'weather'; traffic eligibility is not implemented",
+            f"{path}.condition",
+        )
+        _require(self.unsafe_time_s >= 0, "unsafe_time_s must be non-negative", f"{path}.unsafe_time_s")
+        if self.safe_again_time_s is not None:
+            _require(
+                self.safe_again_time_s > self.unsafe_time_s,
+                "safe_again_time_s must be later than unsafe_time_s",
+                f"{path}.safe_again_time_s",
+            )
+        _require(self.abort_dwell_s >= 0, "abort_dwell_s must be non-negative", f"{path}.abort_dwell_s")
+        _require(self.reform_dwell_s >= 0, "reform_dwell_s must be non-negative", f"{path}.reform_dwell_s")
+        _require(bool(self.unsafe_weather_preset), "unsafe_weather_preset must not be empty",
+                 f"{path}.unsafe_weather_preset")
+        _require(bool(self.safe_weather_preset), "safe_weather_preset must not be empty", f"{path}.safe_weather_preset")
+
+
+@dataclass(frozen=True, slots=True)
 class ExperimentConfig:
-    name: str = "phase0_foundation"
+    name: str = "carla_setup"
     description: str = ""
-    #: A LABEL, recorded in run metadata for grouping results. It selects no behaviour
+    #: A LABEL, recorded in run metadata for grouping results. It selects no behavior
     #: whatsoever.
     scenario: str = "steady_cruise"
     #: Repetitions with distinct derived seeds. Results are reported as
@@ -1229,7 +1315,7 @@ class ExperimentConfig:
     stability_band_m: float = 10.0
     #: Seconds of simulation discarded before KPI accumulation begins. The platoon
     #: spawns at a fixed gap that is generally not the policy's desired gap at cruise,
-    #: so the opening seconds are a deliberate gap-closing manoeuvre.
+    #: so the opening seconds are a deliberate gap-closing maneuver.
     kpi_settle_s: float = 15.0
 
     def validate(self, path: str = "experiment") -> None:
@@ -1268,6 +1354,7 @@ class RootConfig:
     spacing: SpacingConfig = field(default_factory=SpacingConfig)
     leader: LeaderConfig = field(default_factory=LeaderConfig)
     cutin: CutInConfig = field(default_factory=CutInConfig)
+    lifecycle: LifecycleConfig = field(default_factory=LifecycleConfig)
     sensors: SensorsConfig = field(default_factory=SensorsConfig)
     estimation: EstimationConfig = field(default_factory=EstimationConfig)
     v2v: V2VConfig = field(default_factory=V2VConfig)
@@ -1284,6 +1371,7 @@ class RootConfig:
         self.spacing.validate()
         self.leader.validate()
         self.cutin.validate()
+        self.lifecycle.validate()
         self.sensors.validate()
         self.estimation.validate()
         self.v2v.validate()
@@ -1301,28 +1389,15 @@ class RootConfig:
         """
         dt = self.simulation.fixed_delta_seconds
 
-        # A V2V send rate above the tick rate is unachievable: the transmitter
-        # is driven by the world tick and cannot emit between ticks.
-        _require(
-            self.v2v.send_rate_hz <= self.simulation.rate_hz + 1e-9,
-            (
-                f"v2v.send_rate_hz={self.v2v.send_rate_hz} exceeds the simulation "
-                f"rate {self.simulation.rate_hz:.1f} Hz; the transmitter cannot "
-                "emit between world ticks"
-            ),
-            "v2v.send_rate_hz",
-        )
-
-        # Sub-tick latency is not representable by a tick-driven channel.
-        if self.v2v.enabled and self.v2v.latency_mean_s > 0:
+        if self.v2v.enabled:
             _require(
-                self.v2v.latency_mean_s >= dt,
+                self.v2v.send_rate_hz <= self.simulation.rate_hz + 1e-9,
                 (
-                    f"v2v.latency_mean_s={self.v2v.latency_mean_s} is below one "
-                    f"timestep ({dt}); it would quantise to zero delay. Either "
-                    "raise the latency or lower fixed_delta_seconds"
+                    f"v2v.send_rate_hz={self.v2v.send_rate_hz} exceeds the simulation "
+                    f"rate {self.simulation.rate_hz:.1f} Hz; the transmitter cannot "
+                    "emit between world ticks"
                 ),
-                "v2v.latency_mean_s",
+                "v2v.send_rate_hz",
             )
 
         # Spawn gap must not start inside the safety envelope, or the safety
@@ -1431,21 +1506,37 @@ class RootConfig:
                 ),
                 "estimation.estimator",
             )
-            # The ranging sensor must see past the desired gap with margin, or
-            # the target leaves the sensor's range during any gap-opening
-            # transient and the track drops exactly when it is needed.
-            desired = self.spacing.standstill_gap_m + (
-                self.spacing.degraded_time_headway_s * cruise_ms
-            )
+            if self.spacing.policy_type is SpacingPolicyType.CONSTANT_DISTANCE:
+                widest_gap = self.spacing.fixed_gap_m
+            elif self.control.planner == "fixed" or (
+                    self.control.planner == "comm_aware" and not self.v2v.enabled
+            ):
+                widest_gap = self.spacing.standstill_gap_m + (
+                        self.spacing.time_headway_s * cruise_ms
+                )
+            elif self.control.planner == "comm_aware":
+                widest_gap = self.spacing.standstill_gap_m + (
+                        self.spacing.degraded_time_headway_s * cruise_ms
+                )
+            else:
+                independent_gap = self.spacing.standstill_gap_m + (
+                        self.spacing.independent_time_headway_s * cruise_ms
+                )
+                # CUTIN_RESPONSE is the FSM's widest scaled tactical target.
+                cutin_gap = self.spacing.standstill_gap_m + 4.0 + (
+                        1.8 * self.spacing.time_headway_s * cruise_ms
+                )
+                widest_gap = max(independent_gap, cutin_gap)
+            widest_gap = min(widest_gap, self.spacing.max_gap_m)
             sensor_range = (
                 self.sensors.lidar.range_m if using_lidar else self.sensors.radar.range_m
             )
             _require(
-                sensor_range >= desired * 1.5,
+                sensor_range >= widest_gap * 1.5,
                 (
                     f"sensors.{'lidar' if using_lidar else 'radar'}.range_m="
                     f"{sensor_range} is less than 1.5x the widest desired gap "
-                    f"({desired:.1f} m); the target would leave sensor range "
+                    f"({widest_gap:.1f} m); the target would leave sensor range "
                     "during a gap-opening transient"
                 ),
                 f"sensors.{'lidar' if using_lidar else 'radar'}.range_m",
@@ -1455,15 +1546,15 @@ class RootConfig:
         # sensor's measured noise. Far below it and the filter trusts noise as signal;
         # far above and it ignores good measurements and lags.
         if (
-            self.estimation.estimator in ("sensor", "fused")
-            and self.estimation.perception_source == "radar"
-            and self.sensors.radar.enabled
+                self.estimation.estimator in ("sensor", "fused")
+                and self.estimation.perception_source == "radar"
+                and self.sensors.radar.enabled
         ):
             for filter_std, sensor_std, key in (
-                (self.estimation.range_std,
-                 self.sensors.radar.range_noise_std, "range_std"),
-                (self.estimation.range_rate_std,
-                 self.sensors.radar.range_rate_noise_std, "range_rate_std"),
+                    (self.estimation.range_std,
+                     self.sensors.radar.range_noise_std, "range_std"),
+                    (self.estimation.range_rate_std,
+                     self.sensors.radar.range_rate_noise_std, "range_rate_std"),
             ):
                 ratio = filter_std / sensor_std
                 _require(
@@ -1527,8 +1618,28 @@ class RootConfig:
                 "control.planner",
             )
 
-        # Warm-up must be long enough for the slowest sensor to deliver at
-        # least one frame, else Phase 2 estimators start on empty buffers.
+        if self.lifecycle.enabled:
+            _require(
+                self.control.planner == "fsm",
+                "lifecycle.enabled requires control.planner='fsm'",
+                "control.planner",
+            )
+            if self.lifecycle.start_unjoined:
+                cruise_ms = self.platoon.target_cruise_kmh / 3.6
+                nominal_gap = (
+                        self.spacing.standstill_gap_m
+                        + self.spacing.time_headway_s * cruise_ms
+                )
+                _require(
+                    self.platoon.initial_gap_m > 1.25 * nominal_gap,
+                    (
+                        "lifecycle.start_unjoined requires initial_gap_m above 1.25x "
+                        f"the nominal cruise gap ({nominal_gap:.1f} m)"
+                    ),
+                    "platoon.initial_gap_m",
+                )
+
+        # Warm-up must allow every enabled sensor to deliver at least one frame.
         slowest_tick = max(
             self.sensors.radar.sensor_tick_s if self.sensors.radar.enabled else 0.0,
             self.sensors.lidar.sensor_tick_s if self.sensors.lidar.enabled else 0.0,

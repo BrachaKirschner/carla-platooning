@@ -37,7 +37,7 @@ class TelemetryRecord:
     frame: int = 0
     dt: float = 0.0
 
-    # ego state (Phase 1)
+    # ego state
     x: Optional[float] = None
     y: Optional[float] = None
     z: Optional[float] = None
@@ -50,7 +50,7 @@ class TelemetryRecord:
     jerk_comfort: Optional[float] = None
     yaw_rate: Optional[float] = None
 
-    # spacing and relative state (Phase 1-2)
+    # spacing and relative state
     predecessor_id: Optional[int] = None
     gap: Optional[float] = None             # bumper-to-bumper, m
     target_gap: Optional[float] = None
@@ -70,7 +70,7 @@ class TelemetryRecord:
     path_available: Optional[bool] = None
     lookahead_distance: Optional[float] = None
 
-    # ground truth, for estimator error analysis (Phase 2-3)
+    # ground truth for estimator error analysis
     gap_truth: Optional[float] = None
     speed_truth: Optional[float] = None
     gap_estimate_error: Optional[float] = None
@@ -86,7 +86,7 @@ class TelemetryRecord:
     raw_gap: Optional[float] = None
     gap_std: Optional[float] = None
 
-    # control (Phase 1, 4)
+    # control
     desired_accel: Optional[float] = None
     #: Feedforward contribution to the acceleration command, m/s^2, and the
     #: effective gain applied (ramped, so it differs from the configured kff
@@ -101,7 +101,7 @@ class TelemetryRecord:
     steer: Optional[float] = None
     safety_override: Optional[bool] = None
 
-    # decision (Phase 5)
+    # tactical decision
     mode: Optional[str] = None
     emergency: Optional[bool] = None
     decision_reason: Optional[str] = None
@@ -111,7 +111,7 @@ class TelemetryRecord:
     #: distinct from legitimate progression through a manoeuvre.
     rapid_transitions: Optional[int] = None
 
-    # communication (Phase 3)
+    # communication
     v2v_quality: Optional[str] = None
     v2v_age: Optional[float] = None
     v2v_latency: Optional[float] = None
@@ -152,7 +152,7 @@ class TelemetryRecord:
         return row
 
 
-#: Canonical column order. Frozen so that logs from any phase concatenate.
+#: Canonical column order. Frozen so that logs from any experiment concatenate.
 TELEMETRY_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(TelemetryRecord))
 
 

@@ -21,7 +21,7 @@ __all__ = ["PlatoonPipeline", "PlatoonSummary"]
 _log = get_logger(__name__)
 
 
-def _variance(values: list) -> float:
+def _variance(values: List[float]) -> float:
     """Population variance; 0.0 for fewer than two samples."""
     if len(values) < 2:
         return 0.0
@@ -29,22 +29,22 @@ def _variance(values: list) -> float:
     return sum((v - mean) ** 2 for v in values) / len(values)
 
 
-def _percentile(values: list, fraction: float) -> float:
+def _percentile(values: List[float], fraction: float) -> float:
     """Nearest-rank percentile; 0.0 for an empty sample."""
     if not values:
         return 0.0
     ordered = sorted(values)
-    index = min(len(ordered) - 1, max(0, int(round(fraction * len(ordered))) - 1))
+    index = min(len(ordered) - 1, max(0, math.ceil(fraction * len(ordered)) - 1))
     return ordered[index]
 
 
 @dataclass
 class PlatoonSummary:
-    """Running KPI accumulators, finalised into the run metadata.
+    """Running KPI accumulators, finalized into the run metadata.
 
     Kept as streaming statistics rather than by retaining every sample: a
     5-truck, 300 s run is 30 000 samples per signal, and the batch runner in
-    Phase 6 executes hundreds of runs. The authoritative KPI computation is
+    Evaluation executes hundreds of runs. The authoritative KPI computation is
     still done offline from the telemetry CSV -- these exist so a run reports
     its own headline numbers without a separate analysis pass.
     """
@@ -68,11 +68,16 @@ class PlatoonSummary:
     #: Ticks spent in the emergency state, excluded from the comfort KPI.
     emergency_ticks: Dict[int, int] = field(default_factory=dict)
     _emergency_filter_cooldown: Dict[int, int] = field(default_factory=dict)
-    jerk_samples: Dict[int, list] = field(default_factory=dict)
+    jerk_samples: Dict[int, List[float]] = field(default_factory=dict)
     #: Ticks below the comfort speed floor, measured but not judged.
     low_speed_ticks: Dict[int, int] = field(default_factory=dict)
     peak_low_speed_jerk: Dict[int, float] = field(default_factory=dict)
     comfort_min_speed: float = 0.0
+    #: Optional scripted emergency interval. A follower is already responding
+    #: to the leader's emergency before its own local urgent flag necessarily
+    #: trips, so the whole known maneuver belongs outside the comfort sample.
+    scripted_emergency_start_s: Optional[float] = None
+    scripted_emergency_end_s: Optional[float] = None
 
     # required metrics: stability, energy proxy, computation
     #: Squared gap error, for RMSE. Reported alongside the mean absolute error
@@ -94,8 +99,9 @@ class PlatoonSummary:
     #: absolute consumption figure.
     tractive_effort_sum: Dict[int, float] = field(default_factory=dict)
     throttle_sum: Dict[int, float] = field(default_factory=dict)
-    speed_samples: Dict[int, list] = field(default_factory=dict)
-    accel_samples: Dict[int, list] = field(default_factory=dict)
+    throttle_count: Dict[int, int] = field(default_factory=dict)
+    speed_samples: Dict[int, List[float]] = field(default_factory=dict)
+    accel_samples: Dict[int, List[float]] = field(default_factory=dict)
     #: Per-tick controller computation time, seconds.
     compute_times: List[float] = field(default_factory=list)
     dt_nominal: float = 0.05
@@ -104,25 +110,30 @@ class PlatoonSummary:
     #: dominates the jerk statistics -- so it is recorded as an outcome in its
     #: own right rather than left to be inferred from a negative minimum gap.
     collided: Dict[int, bool] = field(default_factory=dict)
+    follower_indices: List[int] = field(default_factory=list)
 
     def observe(self, record: TelemetryRecord) -> None:
         index = record.platoon_index
-        # A follower with no tracked target reports an infinite gap, and hence
-        # an infinite gap error. That is a meaningful STATE, not a measurement,
-        # and letting it into a mean or a peak makes the whole KPI inf --
-        # which is how a dropout silently destroyed the reported statistics.
-        # The ticks are counted separately instead.
-        if record.gap_error is not None and not math.isfinite(record.gap_error):
+        gap_error = record.gap_error
+        # A non-finite gap error denotes a lost target. It is a state rather
+        # than a gap measurement, but the rest of the telemetry remains valid.
+        if gap_error is not None and not math.isfinite(gap_error):
             self.no_target_ticks[index] = self.no_target_ticks.get(index, 0) + 1
-            return
-        # required metrics
-        if record.gap_error is not None and math.isfinite(record.gap_error):
+        elif gap_error is not None:
             self.gap_error_sq_sum[index] = (
-                self.gap_error_sq_sum.get(index, 0.0) + record.gap_error ** 2
+                    self.gap_error_sq_sum.get(index, 0.0) + gap_error ** 2
             )
             self.within_band_ticks[index] = self.within_band_ticks.get(index, 0) + (
-                1 if abs(record.gap_error) <= self.stability_band_m else 0
+                1 if abs(gap_error) <= self.stability_band_m else 0
             )
+            self.gap_error_sum[index] = self.gap_error_sum.get(index, 0.0) + gap_error
+            self.gap_error_abs_sum[index] = (
+                    self.gap_error_abs_sum.get(index, 0.0) + abs(gap_error)
+            )
+            self.gap_error_peak[index] = max(
+                self.gap_error_peak.get(index, 0.0), abs(gap_error)
+            )
+            self.gap_error_count[index] = self.gap_error_count.get(index, 0) + 1
 
         # Safety-intervention durations: count consecutive overridden ticks and
         # close the run when the override clears.
@@ -136,34 +147,31 @@ class PlatoonSummary:
 
         if record.throttle is not None:
             self.throttle_sum[index] = self.throttle_sum.get(index, 0.0) + record.throttle
+            self.throttle_count[index] = self.throttle_count.get(index, 0) + 1
         if record.speed is not None:
             self.speed_samples.setdefault(index, []).append(record.speed)
             # Positive tractive effort proxy: only accelerating work counts,
             # since braking dissipates rather than consumes.
             if record.accel is not None and record.accel > 0.0:
                 self.tractive_effort_sum[index] = (
-                    self.tractive_effort_sum.get(index, 0.0)
-                    + record.accel * record.speed * self.dt_nominal
+                        self.tractive_effort_sum.get(index, 0.0)
+                        + record.accel * record.speed * self.dt_nominal
                 )
         if record.accel is not None and abs(record.accel) < 15.0:
             self.accel_samples.setdefault(index, []).append(record.accel)
 
-        if record.gap_error is not None:
-            self.gap_error_sum[index] = self.gap_error_sum.get(index, 0.0) + record.gap_error
-            self.gap_error_abs_sum[index] = (
-                self.gap_error_abs_sum.get(index, 0.0) + abs(record.gap_error)
-            )
-            self.gap_error_peak[index] = max(
-                self.gap_error_peak.get(index, 0.0), abs(record.gap_error)
-            )
-            self.gap_error_count[index] = self.gap_error_count.get(index, 0) + 1
-        if record.gap is not None:
+        if record.gap is not None and math.isfinite(record.gap):
             self.min_gap[index] = min(self.min_gap.get(index, float("inf")), record.gap)
-        if record.ttc is not None:
+        if record.ttc is not None and math.isfinite(record.ttc):
             self.min_ttc[index] = min(self.min_ttc.get(index, float("inf")), record.ttc)
         if record.accel is not None:
             # Acceleration and deceleration answer to different limits
             # (comfort versus braking authority), so they are tracked apart.
+            # A valid trace that happens to contain only one sign still has a
+            # well-defined peak of zero in the other direction.  ``None`` is
+            # reserved for a trace with no acceleration samples at all.
+            self.peak_accel.setdefault(index, 0.0)
+            self.peak_decel.setdefault(index, 0.0)
             if record.accel >= 0.0:
                 self.peak_accel[index] = max(self.peak_accel.get(index, 0.0), record.accel)
             else:
@@ -173,8 +181,16 @@ class PlatoonSummary:
         if record.jerk is not None:
             self.peak_jerk[index] = max(self.peak_jerk.get(index, 0.0), abs(record.jerk))
         # Comfort is not evaluated during an emergency stop.
+        scripted_emergency = bool(
+            self.scripted_emergency_start_s is not None
+            and self.scripted_emergency_end_s is not None
+            and self.scripted_emergency_start_s
+            <= record.sim_time
+            <= self.scripted_emergency_end_s
+        )
         emergency_now = bool(
             record.emergency or record.safety_override or record.urgent
+            or scripted_emergency
         )
         if emergency_now:
             # ``jerk_comfort`` is based on a 0.5 Hz first-order acceleration
@@ -191,9 +207,9 @@ class PlatoonSummary:
             if not emergency_now:
                 self._emergency_filter_cooldown[index] = cooldown - 1
         elif (
-            record.jerk_comfort is not None
-            and record.speed is not None
-            and record.speed < self.comfort_min_speed
+                record.jerk_comfort is not None
+                and record.speed is not None
+                and record.speed < self.comfort_min_speed
         ):
             # Below road speed the trace is dominated by stopping transients,
             # which the comfort KPI does not describe. Measured and reported,
@@ -207,21 +223,66 @@ class PlatoonSummary:
             self.peak_jerk_comfort[index] = max(
                 self.peak_jerk_comfort.get(index, 0.0), value
             )
-            # Retained for the percentile. Bounded so a long run cannot grow
-            # memory without limit; reservoir-free because the tail is what
-            # matters and the head is cheap to keep.
-            samples = self.jerk_samples.setdefault(index, [])
-            if len(samples) < 200_000:
-                samples.append(value)
+            self.jerk_samples.setdefault(index, []).append(value)
+
+    def _intervention_durations(self) -> List[float]:
+        """Return closed and currently active intervention durations."""
+        return self.intervention_durations + [
+            ticks * self.dt_nominal
+            for ticks in self._intervention_run.values()
+            if ticks
+        ]
+
+    def _follower_metrics(self, index: int) -> Dict[str, Any]:
+        """Return unrounded metrics for one follower."""
+        gap_count = self.gap_error_count.get(index, 0)
+        throttle_count = self.throttle_count.get(index, 0)
+        comfort_samples = self.jerk_samples.get(index, [])
+        peak_accel = self.peak_accel.get(index)
+        peak_decel = self.peak_decel.get(index)
+        return {
+            "valid_gap_samples": gap_count,
+            "mean_gap_error_m": self.gap_error_sum[index] / gap_count if gap_count else None,
+            "mean_abs_gap_error_m": (
+                self.gap_error_abs_sum[index] / gap_count if gap_count else None
+            ),
+            "peak_abs_gap_error_m": self.gap_error_peak.get(index),
+            "min_gap_m": self.min_gap.get(index),
+            "min_ttc_s": self.min_ttc.get(index),
+            "peak_accel_ms2": peak_accel,
+            "peak_decel_ms2": peak_decel,
+            "peak_abs_accel_ms2": (
+                max(peak_accel or 0.0, peak_decel or 0.0)
+                if peak_accel is not None or peak_decel is not None else None
+            ),
+            "peak_abs_jerk_ms3": self.peak_jerk.get(index),
+            "peak_comfort_jerk_ms3": self.peak_jerk_comfort.get(index),
+            "p99_comfort_jerk_ms3": (
+                _percentile(comfort_samples, 0.99) if comfort_samples else None
+            ),
+            "comfort_jerk_samples": len(comfort_samples),
+            "rmse_gap_error_m": (
+                math.sqrt(self.gap_error_sq_sum[index] / gap_count) if gap_count else None
+            ),
+            "within_band_percent": (
+                100.0 * self.within_band_ticks.get(index, 0) / gap_count
+                if gap_count else None
+            ),
+            "tractive_effort_proxy_j_per_kg": self.tractive_effort_sum.get(index, 0.0),
+            "mean_throttle": self.throttle_sum[index] / throttle_count if throttle_count else None,
+            "speed_variance_m2s2": _variance(self.speed_samples.get(index, [])),
+            "accel_variance_m2s4": _variance(self.accel_samples.get(index, [])),
+        }
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serialisable summary keyed by platoon index."""
-        followers = sorted(self.gap_error_count)
+        """Return a serializable run summary with metrics for every follower."""
+        durations = self._intervention_durations()
         result = {
             "ticks": self.ticks,
             "kpi_window_start_s": round(self.window_start_s, 3),
             "kpi_window_ticks": self.window_ticks,
             "safety_interventions": self.safety_interventions,
+            "safety_override_ticks": self.safety_interventions,
             "collisions": sorted(i for i, hit in self.collided.items() if hit),
             "no_target_ticks": {str(k): v for k, v in sorted(self.no_target_ticks.items())},
             "low_speed_ticks": {str(k): v for k, v in sorted(self.low_speed_ticks.items())},
@@ -230,10 +291,10 @@ class PlatoonSummary:
             },
             "emergency_ticks": {str(k): v for k, v in sorted(self.emergency_ticks.items())},
             "stability_band_m": self.stability_band_m,
-            "intervention_count": len(self.intervention_durations),
-            "intervention_total_s": round(sum(self.intervention_durations), 3),
+            "intervention_count": len(durations),
+            "intervention_total_s": round(sum(durations), 3),
             "intervention_max_s": round(
-                max(self.intervention_durations, default=0.0), 3
+                max(durations, default=0.0), 3
             ),
             "compute_time_mean_ms": round(
                 1000.0 * sum(self.compute_times) / len(self.compute_times), 4
@@ -247,54 +308,21 @@ class PlatoonSummary:
             "compute_overruns": sum(
                 1 for t in self.compute_times if t > self.dt_nominal
             ),
-            "per_follower": {
-                str(i): {
-                    "mean_gap_error_m": round(
-                        self.gap_error_sum[i] / self.gap_error_count[i], 4
-                    ),
-                    "mean_abs_gap_error_m": round(
-                        self.gap_error_abs_sum[i] / self.gap_error_count[i], 4
-                    ),
-                    "peak_abs_gap_error_m": round(self.gap_error_peak[i], 4),
-                    "min_gap_m": round(self.min_gap.get(i, float("nan")), 4),
-                    "min_ttc_s": (
-                        None if self.min_ttc.get(i, float("inf")) == float("inf")
-                        else round(self.min_ttc[i], 4)
-                    ),
-                    "peak_accel_ms2": round(self.peak_accel.get(i, 0.0), 4),
-                    "peak_decel_ms2": round(self.peak_decel.get(i, 0.0), 4),
-                    "peak_abs_accel_ms2": round(
-                        max(self.peak_accel.get(i, 0.0), self.peak_decel.get(i, 0.0)), 4
-                    ),
-                    "peak_abs_jerk_ms3": round(self.peak_jerk.get(i, 0.0), 4),
-                    "peak_comfort_jerk_ms3": round(
-                        self.peak_jerk_comfort.get(i, 0.0), 4
-                    ),
-                    "p99_comfort_jerk_ms3": round(_percentile(
-                        self.jerk_samples.get(i, []), 0.99), 4),
-                    "rmse_gap_error_m": round(
-                        math.sqrt(self.gap_error_sq_sum.get(i, 0.0)
-                                  / max(1, self.gap_error_count[i])), 4
-                    ),
-                    "within_band_percent": round(
-                        100.0 * self.within_band_ticks.get(i, 0)
-                        / max(1, self.gap_error_count[i]), 2
-                    ),
-                    "tractive_effort_proxy_j_per_kg": round(
-                        self.tractive_effort_sum.get(i, 0.0), 3
-                    ),
-                    "mean_throttle": round(
-                        self.throttle_sum.get(i, 0.0) / max(1, self.gap_error_count[i]), 4
-                    ),
-                    "speed_variance_m2s2": round(_variance(
-                        self.speed_samples.get(i, [])), 5),
-                    "accel_variance_m2s4": round(_variance(
-                        self.accel_samples.get(i, [])), 5),
-                }
-                for i in followers
-            },
         }
-        result["original_criteria"] = evaluate_original_criteria(result)
+        raw_followers = {
+            str(index): self._follower_metrics(index)
+            for index in sorted(set(self.follower_indices) | set(self.gap_error_count))
+        }
+        result["per_follower"] = {
+            key: {
+                metric: round(value, 4) if isinstance(value, float) else value
+                for metric, value in metrics.items()
+            }
+            for key, metrics in raw_followers.items()
+        }
+        result["original_criteria"] = evaluate_original_criteria(
+            {**result, "per_follower": raw_followers}
+        )
         return result
 
 
@@ -302,15 +330,15 @@ class PlatoonPipeline:
     """Builds and advances the full set of per-vehicle agents."""
 
     def __init__(
-        self,
-        vehicles: Sequence[Vehicle],
-        config: RootConfig,
-        carla_map: Any,
-        profile_start_time: float = 0.0,
-        sensor_suites: Optional[Dict[int, Any]] = None,
-        channel: Optional[Any] = None,
-        cutin: Optional[Any] = None,
-        traffic_manager: Optional[Any] = None,
+            self,
+            vehicles: Sequence[Vehicle],
+            config: RootConfig,
+            carla_map: Any,
+            profile_start_time: float = 0.0,
+            sensor_suites: Optional[Dict[int, Any]] = None,
+            channel: Optional[Any] = None,
+            cutin: Optional[Any] = None,
+            traffic_manager: Optional[Any] = None,
     ) -> None:
         if len(vehicles) < 2:
             raise ValueError("a platoon needs at least two vehicles")
@@ -321,7 +349,9 @@ class PlatoonPipeline:
         self._kpi_start = profile_start_time + config.experiment.kpi_settle_s
         self._leader = LeaderAgent(
             vehicles[0], config, carla_map,
-            profile_start_time=profile_start_time, channel=channel,
+            profile_start_time=profile_start_time,
+            channel=channel,
+            sensors=sensor_suites.get(vehicles[0].id),
         )
         self._sensor_suites = sensor_suites
         self._channel = channel
@@ -329,13 +359,13 @@ class PlatoonPipeline:
         self._topology: Dict[int, list] = {}
         self._followers: List[FollowerAgent] = [
             FollowerAgent(
-                vehicles[i], vehicles[i - 1], config,
+                vehicles[i], vehicles[i - 1], config, carla_map,
                 sensors=sensor_suites.get(vehicles[i].id),
                 channel=channel,
             )
             for i in range(1, len(vehicles))
         ]
-        self._summary = PlatoonSummary()
+        self._summary = self._new_summary()
 
         if channel is not None:
             from platoon.comms.transmitter import build_topology
@@ -344,15 +374,6 @@ class PlatoonPipeline:
                 [v.id for v in vehicles], config.v2v.topology
             )
 
-        # The leader needs the Traffic Manager to impose its profile speed when
-        # steering is delegated to it.
-        if traffic_manager is not None:
-            self._leader.attach_traffic_manager(traffic_manager)
-
-        self._summary.window_start_s = self._kpi_start
-        self._summary.comfort_min_speed = config.experiment.comfort_min_speed_ms
-        self._summary.dt_nominal = config.simulation.fixed_delta_seconds
-        self._summary.stability_band_m = config.experiment.stability_band_m
         #: Watchdog: how long the leader has been stationary while commanded to
         #: cruise. A crashed leader invalidates everything downstream.
         self._leader_stalled_since: Optional[float] = None
@@ -371,11 +392,11 @@ class PlatoonPipeline:
         )
 
     def tick(self, snapshot: SimSnapshot) -> List[TelemetryRecord]:
-        """Advance every agent one step, timing the controller work."""
+        """Advance every agent one step and time the Python pipeline work."""
         started = time.perf_counter()
         records = self._tick(snapshot)
-        # Controller computation time only: excludes the simulator's own step,
-        # so this measures the cost of the control stack rather than of CARLA.
+        # Excludes the simulator's world step, but includes polling, messaging,
+        # agent updates, telemetry assembly and summary accumulation.
         # A synchronous simulation does not run in real time, so this is a
         # feasibility indicator, not a demonstration of real-time execution.
         self._summary.compute_times.append(time.perf_counter() - started)
@@ -383,8 +404,7 @@ class PlatoonPipeline:
 
     def _tick(self, snapshot: SimSnapshot) -> List[TelemetryRecord]:
         """Advance every agent and return this tick's telemetry rows."""
-        # Drain all sensor queues first, so every agent in this tick sees the
-        # same measurement set for the same frame.
+        # Poll sensor suites against the current simulation frame before agents update.
         for suite in self._sensor_suites.values():
             suite.poll(snapshot.frame)
 
@@ -398,9 +418,7 @@ class PlatoonPipeline:
                     snapshot.sim_time, self._topology.get(agent.vehicle.id, [])
                 )
 
-        # The intruder is advanced BEFORE the platoon, so followers observe it
-        # at its current pose rather than one tick stale -- the same ordering
-        # argument as the front-to-back follower update.
+        # Update the cut-in before the platoon applies its controls for this tick.
         if self._cutin is not None:
             self._cutin.tick(snapshot.sim_time)
 
@@ -408,20 +426,15 @@ class PlatoonPipeline:
         self._check_leader_speed(snapshot.sim_time)
         self._check_leader_tracks_its_profile(snapshot.sim_time)
         records = [self._leader.tick(snapshot)]
-        # Front to back: each follower sees its predecessor's freshest pose.
+        # Front to back so follower updates can use predecessor state published this tick.
         for follower in self._followers:
             records.append(follower.tick(snapshot))
 
         self._summary.ticks += 1
-        # Safety interventions are counted over the WHOLE run, not just the
-        # analysis window: an intervention during the spawn transient is still
-        # a real safety event and must not be filtered out of the record.
+        # Safety events include the settling period.
         for record in records:
             if record.safety_override:
                 self._summary.safety_interventions += 1
-            # Collisions likewise span the WHOLE run, and more emphatically:
-            # a run whose platoon struck something during the settle window is
-            # not a run whose later KPIs mean anything.
             if record.collision:
                 self._summary.collided[record.platoon_index] = True
         if snapshot.sim_time >= self._kpi_start:
@@ -468,12 +481,10 @@ class PlatoonPipeline:
         elif now - self._leader_fast_since > 5.0:
             self._speed_mismatch_warned = True
             _log.warning(
-                "the leader has been travelling at %.1f m/s for over 5 s, at or "
-                "above the followers' cap of %.1f m/s. They cannot close the "
-                "gap while this holds, and the spacing KPIs below measure that, "
-                "not the controller. Check that the leader's desired speed is "
-                "being applied (platoon.target_cruise_kmh vs the road limit).",
-                speed, cap,
+                "leader speed remained within 0.5 m/s of or above the followers' "
+                "%.1f m/s cap for over 5 s (current %.1f m/s). Check that the "
+                "leader's desired speed is being applied.",
+                cap, speed,
             )
 
     #: Speed shortfall tolerated before the leader is reported as not tracking
@@ -482,7 +493,7 @@ class PlatoonPipeline:
     #: its setpoint by something outside the controller.
     _SPEED_SHORTFALL_MS = 2.0
     #: Seconds the shortfall must persist. Longer than any step or brake
-    #: transient the profiles command, so a legitimate manoeuvre cannot trip it.
+    #: transient the profiles command, so a legitimate maneuver cannot trip it.
     _SPEED_SHORTFALL_S = 6.0
 
     def _check_leader_tracks_its_profile(self, now: float) -> None:
@@ -554,13 +565,9 @@ class PlatoonPipeline:
             return
         if now - self._leader_stalled_since >= self._STALL_TIMEOUT_S:
             raise RunAbortedError(
-                f"the leader has been stationary for "
-                f"{now - self._leader_stalled_since:.1f} s while commanded to "
-                f"{target:.1f} m/s -- it has almost certainly left the road or "
-                f"collided.\n"
-                f"Everything measured after this point is impact response, not "
-                f"control. Run 'python scripts/diagnose_run.py' for the leader's "
-                f"trajectory, steering and cross-track error."
+                f"Leader speed stayed below {self._ALIVE_SPEED:.0f} m/s for "
+                f"{now - self._leader_stalled_since:.1f} s while the target was "
+                f"{target:.1f} m/s."
             )
 
     @property
@@ -584,4 +591,29 @@ class PlatoonPipeline:
         self._leader.reset()
         for follower in self._followers:
             follower.reset()
-        self._summary = PlatoonSummary()
+        self._summary = self._new_summary()
+        self._leader_stalled_since = None
+        self._leader_fast_since = None
+        self._speed_mismatch_warned = False
+        self._leader_slow_since = None
+        self._speed_shortfall_warned = False
+        self._leader_reached_target = False
+
+    def _new_summary(self) -> PlatoonSummary:
+        """Create a per-run summary using this pipeline's experiment settings."""
+        summary = PlatoonSummary(
+            window_start_s=self._kpi_start,
+            comfort_min_speed=self._config.experiment.comfort_min_speed_ms,
+            dt_nominal=self._config.simulation.fixed_delta_seconds,
+            stability_band_m=self._config.experiment.stability_band_m,
+            follower_indices=[index + 1 for index in range(len(self._followers))],
+        )
+        if self._config.leader.profile == "brake":
+            summary.scripted_emergency_start_s = (
+                    self._kpi_start - self._config.experiment.kpi_settle_s
+                    + self._config.leader.event_time_s
+            )
+            summary.scripted_emergency_end_s = (
+                    summary.scripted_emergency_start_s + self._config.leader.brake_duration_s
+            )
+        return summary

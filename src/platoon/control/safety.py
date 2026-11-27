@@ -44,6 +44,10 @@ class PassthroughSafetyMonitor:
     def diagnostics(self) -> SafetyDiagnostics:
         return SafetyDiagnostics()
 
+    @property
+    def active(self) -> bool:
+        return False
+
     def reset(self) -> None:
         """No internal state."""
 
@@ -79,7 +83,7 @@ class TTCSafetyMonitor:
         return self._abort_recommended
 
     @staticmethod
-    def time_to_collision(rel: RelativeState) -> float:
+    def time_to_collision(rel: RelativeState, ego_accel: float = 0.0) -> float:
         """Constant-deceleration TTC, seconds. ``inf`` when no impact occurs.
 
         Solves ``gap + v_rel*t + 0.5*a_rel*t^2 = 0`` for the smallest positive
@@ -91,10 +95,12 @@ class TTCSafetyMonitor:
         if not math.isfinite(gap):
             return math.inf
         v_rel = rel.range_rate
-        # Relative acceleration is only knowable when V2V supplies the
-        # predecessor's; with radar alone the quadratic term is unavailable and
-        # the estimate degrades gracefully to the first-order form.
-        a_rel = rel.predecessor_accel if rel.valid_v2v else 0.0
+        # Relative acceleration is predecessor minus ego acceleration.  The
+        # previous implementation used predecessor acceleration alone, which
+        # became too pessimistic once both trucks were already braking.  With
+        # radar alone predecessor acceleration is unknown, so retain the
+        # documented constant-closing-rate fallback.
+        a_rel = rel.predecessor_accel - ego_accel if rel.valid_v2v else 0.0
 
         if abs(a_rel) < 1e-6:
             if v_rel >= -1e-3:
@@ -127,7 +133,7 @@ class TTCSafetyMonitor:
         if not self._cfg.enabled:
             return command, False
 
-        ttc = self.time_to_collision(rel)
+        ttc = self.time_to_collision(rel, ego.accel)
         reason = ""
         if self._gap_guard.update(rel.gap):
             reason = f"gap {rel.gap:.2f} m below minimum {self._cfg.min_gap_m:.2f} m"
@@ -188,6 +194,11 @@ class TTCSafetyMonitor:
     @property
     def diagnostics(self) -> SafetyDiagnostics:
         return self._diagnostics
+
+    @property
+    def active(self) -> bool:
+        """Whether braking authority is currently being asserted."""
+        return self._authority > 0.0
 
     @property
     def interventions(self) -> int:

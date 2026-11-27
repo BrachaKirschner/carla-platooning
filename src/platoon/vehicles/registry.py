@@ -1,8 +1,8 @@
-"""Central registry guaranteeing destruction of every spawned actor."""
+"""Track spawned CARLA actors and clean them up at the end of a run."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from platoon.simulation.carla_api import get_carla
 from platoon.telemetry.console import get_logger
@@ -11,21 +11,32 @@ __all__ = ["ActorRegistry"]
 
 _log = get_logger(__name__)
 
+ActorEntry = Tuple[Any, str, bool]
+
 
 class ActorRegistry:
-    """Tracks spawned actors and guarantees their destruction."""
+    """Track actors owned by one simulation run."""
 
     def __init__(self, client: Any) -> None:
         self._client = client
-        #: (actor, label, is_sensor), retained in spawn order.
-        self._actors: List[Tuple[Any, str, bool]] = []
-        self._destroyed = False
+        self._actors: List[ActorEntry] = []
+        self._closed = False
 
     # registration
     def register(self, actor: Any, label: str = "", is_sensor: bool = False) -> Any:
-        """Record an actor for later destruction. Returns the actor."""
+        """Record an actor for later destruction and return it."""
         if actor is None:
             return None
+        if self._closed:
+            raise RuntimeError("cannot register an actor after cleanup has started")
+
+        key = self._actor_key(actor)
+        if any(
+                self._actor_key(registered) == key
+                for registered, _label, _sensor in self._actors
+        ):
+            return actor
+
         self._actors.append((actor, label or self._describe(actor), is_sensor))
         return actor
 
@@ -33,81 +44,135 @@ class ActorRegistry:
         return self.register(sensor, label=label, is_sensor=True)
 
     @staticmethod
+    def _actor_key(actor: Any) -> Tuple[str, int]:
+        """Use the CARLA id so two proxies for one actor are registered once."""
+        try:
+            return "actor", int(actor.id)
+        except (AttributeError, TypeError, ValueError):
+            return "object", id(actor)
+
+    @staticmethod
     def _describe(actor: Any) -> str:
         try:
             return f"{actor.type_id}#{actor.id}"
-        except AttributeError:  # pragma: no cover - stand-in actors
+        except AttributeError:  # pragma: no cover - simple test doubles
             return repr(actor)
 
     # teardown
     def destroy_all(self) -> int:
-        """Destroy every registered actor. Idempotent; never raises.
+        """Attempt to destroy all pending actors without advancing the world.
 
-        Returns the number of actors successfully destroyed.
+        Failed actors remain registered so a later call can retry them. The
+        return value counts actors destroyed by this call, not actors that were
+        already absent.
         """
-        if self._destroyed or not self._actors:
-            self._destroyed = True
+        self._closed = True
+        if not self._actors:
             return 0
 
-        # Reverse spawn order: sensors are spawned attached to vehicles, so
-        # destroying in reverse naturally removes children before parents.
+        # Sensors are attached after their vehicles, so reverse spawn order
+        # removes children before parents.
         ordered = list(reversed(self._actors))
-
-        # Sensors must stop listening first. A callback that fires after the
-        # actor is freed crashes the client process, not just the run.
         for actor, label, is_sensor in ordered:
             if not is_sensor:
                 continue
             try:
-                if hasattr(actor, "is_listening") and actor.is_listening:
-                    actor.stop()
-                elif hasattr(actor, "stop"):
-                    actor.stop()
+                actor.stop()
+            except AttributeError:
+                continue
             except Exception as exc:
                 _log.debug("could not stop sensor %s: %s", label, exc)
 
-        destroyed = self._batch_destroy(ordered)
-        if destroyed < len(ordered):
-            destroyed += self._individual_destroy(ordered)
+        batch_destroyed, unresolved = self._batch_destroy(ordered)
+        individually_destroyed, unresolved = self._individual_destroy(unresolved)
 
-        _log.info("destroyed %d/%d registered actors", destroyed, len(ordered))
-        self._actors.clear()
-        self._destroyed = True
+        self._actors = list(reversed(unresolved))
+        destroyed = len(batch_destroyed) + len(individually_destroyed)
+        _log.info(
+            "destroyed %d/%d registered actors (%d pending)",
+            destroyed,
+            len(ordered),
+            len(unresolved),
+        )
         return destroyed
 
-    def _batch_destroy(self, ordered: List[Tuple[Any, str, bool]]) -> int:
-        """Single-round-trip batch destruction."""
+    def _batch_destroy(
+            self, ordered: List[ActorEntry]
+    ) -> Tuple[List[ActorEntry], List[ActorEntry]]:
+        """Destroy actors in one round trip and retain per-actor outcomes."""
+        commands: List[Tuple[int, ActorEntry, Any]] = []
+        unresolved_indices: set[int] = set()
         try:
             carla = get_carla()
-            commands = []
-            for actor, _label, _is_sensor in ordered:
+            for ordered_index, entry in enumerate(ordered):
+                actor = entry[0]
                 try:
-                    commands.append(carla.command.DestroyActor(actor.id))
-                except AttributeError:
-                    continue
+                    command = carla.command.DestroyActor(actor.id)
+                except (AttributeError, TypeError, ValueError):
+                    unresolved_indices.add(ordered_index)
+                else:
+                    commands.append((ordered_index, entry, command))
+
             if not commands:
-                return 0
-            responses = self._client.apply_batch_sync(commands, True)
-            failures = [r for r in responses if getattr(r, "error", "")]
-            for failure in failures:
-                _log.debug("batch destroy error: %s", failure.error)
-            return len(responses) - len(failures)
+                return [], ordered
+
+            responses = self._client.apply_batch_sync(
+                [command for _index, _entry, command in commands], False
+            )
+            responses = list(responses)
         except Exception as exc:
             _log.warning("batch destroy failed (%s); falling back to individual", exc)
-            return 0
+            return [], ordered
 
-    def _individual_destroy(self, ordered: List[Tuple[Any, str, bool]]) -> int:
-        """Per-actor fallback when the batch path is unavailable."""
-        destroyed = 0
-        for actor, label, _is_sensor in ordered:
+        destroyed: List[ActorEntry] = []
+        for response_index, (ordered_index, entry, _command) in enumerate(commands):
+            if response_index >= len(responses):
+                unresolved_indices.add(ordered_index)
+                continue
+
+            response = responses[response_index]
+            error = getattr(response, "error", None)
+            if error is None:
+                _log.debug("batch destroy returned a malformed response")
+                unresolved_indices.add(ordered_index)
+            elif error:
+                _log.debug("batch destroy error for %s: %s", entry[1], error)
+                unresolved_indices.add(ordered_index)
+            else:
+                destroyed.append(entry)
+
+        if len(responses) > len(commands):
+            _log.debug(
+                "batch destroy returned %d extra responses",
+                len(responses) - len(commands),
+            )
+        unresolved = [
+            entry
+            for index, entry in enumerate(ordered)
+            if index in unresolved_indices
+        ]
+        return destroyed, unresolved
+
+    @staticmethod
+    def _individual_destroy(
+            ordered: List[ActorEntry],
+    ) -> Tuple[List[ActorEntry], List[ActorEntry]]:
+        """Retry unresolved actors individually in teardown order."""
+        destroyed: List[ActorEntry] = []
+        unresolved: List[ActorEntry] = []
+        for entry in ordered:
+            actor, label, _is_sensor = entry
             try:
-                if hasattr(actor, "is_alive") and not actor.is_alive:
+                if getattr(actor, "is_alive", None) is False:
                     continue
                 if actor.destroy():
-                    destroyed += 1
+                    destroyed.append(entry)
+                else:
+                    unresolved.append(entry)
             except Exception as exc:
                 _log.debug("could not destroy %s: %s", label, exc)
-        return destroyed
+                unresolved.append(entry)
+        return destroyed, unresolved
 
     # context manager
     def __enter__(self) -> "ActorRegistry":
@@ -116,7 +181,7 @@ class ActorRegistry:
     def __exit__(self, *exc_info: object) -> None:
         self.destroy_all()
 
-    # introspection
+    # introspection: these describe actors still pending cleanup.
     def __len__(self) -> int:
         return len(self._actors)
 
@@ -126,7 +191,7 @@ class ActorRegistry:
 
     @property
     def sensor_count(self) -> int:
-        return sum(1 for _a, _l, is_sensor in self._actors if is_sensor)
+        return sum(1 for _actor, _label, is_sensor in self._actors if is_sensor)
 
     def labels(self) -> List[str]:
         return [label for _actor, label, _is_sensor in self._actors]

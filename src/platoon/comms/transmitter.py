@@ -15,7 +15,7 @@ _log = get_logger(__name__)
 
 
 def build_topology(
-    vehicle_ids: Sequence[int], topology: str
+        vehicle_ids: Sequence[int], topology: str
 ) -> Dict[int, List[int]]:
     """Map each sender to the receivers that should hear it.
 
@@ -49,11 +49,11 @@ class V2VTransmitter:
     """Emits messages for one vehicle at the configured rate."""
 
     def __init__(
-        self,
-        vehicle_id: int,
-        platoon_id: int,
-        config: V2VConfig,
-        role: PlatoonRole = PlatoonRole.FOLLOWER,
+            self,
+            vehicle_id: int,
+            platoon_id: int,
+            config: V2VConfig,
+            role: PlatoonRole = PlatoonRole.FOLLOWER,
     ) -> None:
         self._vehicle_id = vehicle_id
         self._platoon_id = platoon_id
@@ -77,11 +77,11 @@ class V2VTransmitter:
         return (now - self._last_send_time) >= self._period - 1e-9
 
     def build(
-        self,
-        now: float,
-        ego: EgoState,
-        mode: BehaviorMode = BehaviorMode.PLATOON_FOLLOW,
-        gnss_position: Optional[Tuple[float, float, float]] = None,
+            self,
+            now: float,
+            ego: EgoState,
+            mode: BehaviorMode = BehaviorMode.PLATOON_FOLLOW,
+            gnss_position: Optional[Tuple[float, float, float]] = None,
     ) -> V2VMessage:
         """Construct the message describing ``ego`` at ``now``."""
         message = V2VMessage(
@@ -90,6 +90,7 @@ class V2VTransmitter:
             seq=self._sequence,
             t_send=now,
             position=gnss_position if gnss_position is not None else ego.position,
+            position_valid=gnss_position is not None,
             velocity=ego.velocity,
             speed=ego.speed,
             # The reason V2V exists in this system: radar cannot supply the

@@ -6,6 +6,7 @@ five scripts is a criterion that will eventually mean five different things.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping, Optional
 
 # Thresholds copied from the original project-design presentation.  Keep the
@@ -52,24 +53,30 @@ def evaluate_original_criteria(
     followers = list(summary.get("per_follower", {}).values())
     have_followers = bool(followers)
 
+    def metric_or(value: Any, fallback: float) -> float:
+        return float(value) if value is not None else fallback
+
+    def reported(value: float) -> Optional[float]:
+        return value if math.isfinite(value) else None
+
     max_mean_gap = max(
-        (float(s.get("mean_abs_gap_error_m", float("inf"))) for s in followers),
+        (metric_or(s.get("mean_abs_gap_error_m"), float("inf")) for s in followers),
         default=float("inf"),
     )
     max_peak_gap = max(
-        (float(s.get("peak_abs_gap_error_m", float("inf"))) for s in followers),
+        (metric_or(s.get("peak_abs_gap_error_m"), float("inf")) for s in followers),
         default=float("inf"),
     )
     max_accel = max(
-        (float(s.get("peak_abs_accel_ms2", float("inf"))) for s in followers),
+        (metric_or(s.get("peak_abs_accel_ms2"), float("inf")) for s in followers),
         default=float("inf"),
     )
     max_jerk = max(
-        (float(s.get("peak_abs_jerk_ms3", float("inf"))) for s in followers),
+        (metric_or(s.get("peak_abs_jerk_ms3"), float("inf")) for s in followers),
         default=float("inf"),
     )
     min_stability = min(
-        (float(s.get("within_band_percent", float("-inf"))) for s in followers),
+        (metric_or(s.get("within_band_percent"), float("-inf")) for s in followers),
         default=float("-inf"),
     )
     finite_ttc = [float(s["min_ttc_s"]) for s in followers if s.get("min_ttc_s") is not None]
@@ -105,8 +112,8 @@ def evaluate_original_criteria(
             "passed": have_followers
             and max_mean_gap < MAX_MEAN_ABS_GAP_ERROR_M
             and max_peak_gap < MAX_PEAK_ABS_GAP_ERROR_M,
-            "observed_max_mean_abs_error_m": max_mean_gap,
-            "observed_max_peak_abs_error_m": max_peak_gap,
+            "observed_max_mean_abs_error_m": reported(max_mean_gap),
+            "observed_max_peak_abs_error_m": reported(max_peak_gap),
             "criteria": "mean absolute error < 2 m and peak absolute error < 5 m",
         },
         "reaction_time": {
@@ -129,8 +136,8 @@ def evaluate_original_criteria(
             "passed": have_followers
             and max_accel < MAX_ABS_ACCEL_MS2
             and max_jerk < MAX_ABS_JERK_MS3,
-            "observed_max_abs_accel_ms2": max_accel,
-            "observed_max_abs_raw_jerk_ms3": max_jerk,
+            "observed_max_abs_accel_ms2": reported(max_accel),
+            "observed_max_abs_raw_jerk_ms3": reported(max_jerk),
             "criteria": "absolute acceleration < 2 m/s^2 and absolute raw jerk < 1 m/s^3",
         },
         "safety": {
@@ -143,7 +150,7 @@ def evaluate_original_criteria(
         },
         "platoon_stability": {
             "passed": have_followers and min_stability >= MIN_WITHIN_TARGET_BAND_PERCENT,
-            "observed_min_within_10m_percent": min_stability,
+            "observed_min_within_10m_percent": reported(min_stability),
             "criterion": "each follower within 10 m of target gap >= 98% of scored time",
         },
         "traffic_impact_optional": {

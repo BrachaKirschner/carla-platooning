@@ -1,214 +1,240 @@
 # Cooperative Truck Platooning in CARLA
 
-This project implements a platoon with one leader and up to four follower
-vehicles. Each follower controls its distance and steering relative to the
-vehicle ahead. The system includes radar and LiDAR perception, simulated vehicle-to-vehicle
-(V2V) communication, Cooperative Adaptive Cruise Control (CACC), Pure Pursuit
-steering, tactical behaviour, and an independent safety controller.
+**Author:** Bracha Kirschner
 
-The project can run against CARLA or against the included offline vehicle model.
-Offline results and live CARLA results are reported separately.
+This project simulates a platoon of trucks in CARLA. One truck leads and up
+to four followers use radar measurements and simulated vehicle-to-vehicle (V2V) messages.
+LiDAR is also implemented as an alternative sensor.
 
-## Main features
+The main goal is to compare Adaptive Cruise Control (ACC) with Cooperative
+Adaptive Cruise Control (CACC). The project also tests V2V loss, emergency
+braking, a cut-in vehicle, and platoon formation and disengagement.
 
-- constant-distance and constant-time-headway spacing policies
-- PID longitudinal control with anti-windup and jerk limiting
-- CACC predecessor-acceleration feedforward
-- Pure Pursuit path tracking
-- selectable radar or LiDAR target association and Kalman filtering
-- latency, jitter, burst loss, and outages in the V2V channel
-- radar/V2V state fusion
-- cut-in, communication-loss, and emergency-braking behaviour
-- TTC-based safety overrides
-- CSV telemetry, event logs, and reproducible configuration files
+## Main parts
 
-The processing order for each simulation tick is:
+- PID and CACC speed and gap control
+- radar and LiDAR sensing
+- simulated V2V delay, packet loss, and outages
+- Pure Pursuit steering
+- safety braking based on time to collision
+- CSV telemetry for reviewing each run
+
+The normal spacing rule is:
 
 ```text
-sensors -> V2V -> estimation -> planning -> control
-        -> actuator mapping -> safety check -> telemetry
+desired gap = 8 m + 0.60 s * speed
 ```
 
-See [docs/REPORT.md](docs/REPORT.md) for the design and results.
-
-## Requirements
-
-- Python 3.10 or later
-- `numpy >= 1.24`
-- `pyyaml >= 6.0`
-- `matplotlib >= 3.7` for figures
-- CARLA with a matching Python client for live runs
-
-Live acceptance testing was performed with CARLA 0.9.16 on Town04. The code was
-also designed for CARLA 0.9.15.
+At 80 km/h this gives a gap of about 21.3 m.
 
 ## Setup
 
-```bash
+Requirements:
+
+- Python 3.10 or later
+- NumPy and PyYAML
+- Matplotlib for figures
+- CARLA 0.9.16 with a matching Python client for live simulation
+
+Create an environment:
+
+```text
 python -m venv .venv
 ```
 
-Activate the environment:
+Activate it on Windows PowerShell:
+
+```powershell
+.venv\Scripts\Activate.ps1
+```
+
+Or on Linux and macOS:
 
 ```bash
-# Windows
-.venv\Scripts\activate
-
-# Linux
 source .venv/bin/activate
 ```
 
-Install the project:
+Then install the project:
 
-```bash
-pip install -e .
-pip install -e ".[analysis]"   # optional: figures
+```text
+python -m pip install -e .
+python -m pip install -e ".[analysis]"
 ```
 
-The scripts also add `src/` to the Python path, so installation is not required
-if NumPy and PyYAML are already available.
+For live simulation, install the CARLA Python wheel supplied with the CARLA
+distribution. The wheel must match both the simulator version and the active
+Python version:
 
-## Running the project
-
-Start CARLA before a live run. Then check the connection and spawn geometry:
-
-```bash
-python scripts/run_phase0_smoke.py
+```text
+python -m pip install <path-to-carla-wheel>
 ```
 
-Common scenarios:
+## Running the experiments and reproducing results
 
-```bash
-python scripts/run_phase1.py
-python scripts/run_phase1.py --config configs/scenarios/phase1_leader_step.yaml
-python scripts/run_phase2.py
-python scripts/run_phase2.py --config configs/scenarios/phase2_lidar_steady_cruise.yaml
-python scripts/run_phase3.py --config configs/scenarios/phase3_v2v_loss.yaml --outage 40 55
-python scripts/run_phase4.py
-python scripts/run_phase5.py --config configs/scenarios/phase5_cutin.yaml
-python scripts/run_phase5.py --config configs/scenarios/phase5_emergency_brake.yaml
-python scripts/run_fuel_proxy.py
-```
+The three main commands are:
 
-Add `--offline` to run with the in-memory model instead of CARLA. For example:
-
-```bash
-python scripts/run_phase1.py --offline
-```
-
-Useful diagnostics:
-
-```bash
-python scripts/diagnose_spawn.py --scan
-python scripts/diagnose_full.py
-python scripts/diagnose_run.py
-```
-
-Configuration starts in `configs/default.yaml`. Scenario files override only
-the values they need. A command-line override uses a dotted key:
-
-```bash
-python scripts/run_phase1.py --set spacing.time_headway_s=0.8
-```
-
-## Tests and reproduction
-
-```bash
+```powershell
 python tests/run_tests.py
-python scripts/verify_all.py
-python scripts/run_live_acceptance.py   # CARLA must already be running
+python scripts/demo_platoon.py --quick
+python scripts/reproduce_results.py
 ```
 
-`run_live_acceptance.py` is the complete live campaign. It runs the component
-suite, every scenario configuration, the fuel proxy and every Phase 6 ablation,
-then writes one Markdown report, one JSON report and a separate log for each
-case under `runs/live_acceptance_<timestamp>/`. Its default one repetition per
-ablation is functional coverage; use `--ablation-repetitions 5` when collecting
-report-quality confidence intervals. Use `--list` to inspect the campaign or
-`--only phase0` to validate a newly started server quickly.
+The first command runs the offline test suite.
+The other two require a running CARLA server.
 
-The current offline baseline is 391 passing tests and 35 reproduced verification
-claims. Full commands, expected output, seeds, and live-CARLA notes are in
-[docs/REPRODUCE.md](docs/REPRODUCE.md).
+### Live CARLA experiments
 
-The compact-gap follow-up is documented in
-[docs/COMPACT_GAP_STUDY.md](docs/COMPACT_GAP_STUDY.md). A 15.2 m candidate
-passed nominal following and V2V loss but failed the live cut-in safety case,
-so the validated 21.3 m default was retained.
+Start CARLA in Town04 before running the live experiments. From the CARLA
+installation directory, use one of the following commands.
 
-Each run writes:
+Windows:
 
-```text
-runs/<timestamp>_<scenario>_<config-hash>/
-  config.yaml
-  metadata.json
-  telemetry.csv
-  events.jsonl
-  run.log
+```bat
+CarlaUE4.exe /Game/Carla/Maps/Town04
 ```
 
-The saved configuration and metadata record the seed, software versions, and
-resolved parameters used for the run.
+Linux:
 
-## Result summary
+```bash
+./CarlaUE4.sh /Game/Carla/Maps/Town04
+```
 
-The controlled offline Phase 4 experiment covers 80 km/h, a 0.6 s headway, four
-followers, and 0.0667-0.25 Hz leader excitation.
-
-| Measurement | Result |
-|---|---:|
-| ACC worst adjacent-pair spacing-error gain | 1.074 |
-| CACC worst adjacent-pair spacing-error gain | 0.993 |
-| CACC worst comfort jerk | 0.71 m/s³ |
-| CACC feedforward gain | 0.58 |
-
-A gain above 1 means a disturbance grows between adjacent vehicles. The offline
-experiment therefore finds ACC string-unstable and CACC string-stable over the
-tested band.
-
-Live CARLA acceptance runs pass for infrastructure, steady cruise, fused
-radar/V2V, V2V loss, cut-in, and emergency braking. Both radar and LiDAR maintain
-100% target association in the recorded steady-cruise runs, although each misses
-the 1.0 m/s³ comfort-jerk target. The live Phase 4 frequency-response run is not a
-valid string-stability measurement: Town04 introduces a large interchange
-disturbance and the vehicles spend too much time at actuator saturation. Its
-measured gains (1.241 for ACC and 1.480 for CACC) are retained as failed
-experimental-validity results, not presented as proof of controller stability.
-
-## Assignment choices and limitations
-
-The assignment's 30 m constant-distance policy is implemented in
-`configs/scenarios/brief_constant_distance_30m.yaml`. It performed poorly under
-a leader speed change, so the main controller uses constant time headway. Both
-results are reported.
-
-The assignment requested LiDAR perception. A selectable LiDAR follower path is
-implemented in `phase2_lidar_steady_cruise.yaml`; radar remains the main fused
-configuration because it measures range rate directly. The live comparison and
-its limitations are reported rather than treating the two sensors as equivalent.
-
-Other limitations are:
-
-- the valid Phase 4 frequency sweep is an offline result at one speed and headway;
-- a valid live sweep needs a long, straight route and less than 1% actuator
-  saturation;
-- the stored actuator coefficients were fitted to the offline model; live runs
-  use online adaptation, and a CARLA-specific fit is still needed;
-- ego pose and the lateral breadcrumb path use simulator state;
-- the V2V model does not include radio interference, congestion, or security;
-- only a scripted cut-in vehicle is used; general surrounding traffic is not
-  evaluated;
-- CARLA has no validated drafting or fuel-flow model, so fuel efficiency is
-  evaluated only as the proposal's throttle/speed-variation proxy.
-
-## Repository layout
+For better performance on computers with limited graphics capabilities,
+the following launch options can be added:
 
 ```text
-configs/             default and scenario configuration
-docs/REPORT.md       design, experiments, results, and limitations
-docs/REPRODUCE.md    reproduction instructions
-docs/development/    short notes from each implementation phase
-scripts/             scenario, analysis, calibration, and diagnostic tools
-src/platoon/         project source code
-tests/               unit and integration tests
+-quality-level=Low -resX=640 -resY=480 -windowed -nosound
+```
+
+Check the connection, then run the short demonstration:
+
+```powershell
+python scripts/check_carla_setup.py
+python scripts/demo_platoon.py --quick
+```
+
+The demonstration shows normal following, a leader speed change, and a V2V
+blackout. Individual scenarios can be run with:
+
+```powershell
+python scripts/run_gap_control.py
+python scripts/run_sensor_experiments.py
+python scripts/run_v2v_experiments.py --config configs/scenarios/v2v_outage.yaml
+python scripts/run_acc_cacc_comparison.py
+python scripts/run_safety_scenarios.py --config configs/scenarios/cutin.yaml
+python scripts/run_safety_scenarios.py --config configs/scenarios/emergency_braking.yaml
+```
+
+To run the full live experiment suite:
+
+```powershell
+python scripts/reproduce_results.py
+```
+
+This runs the existing experiment scripts in sequence and prints a summary. It
+stops if the initial connection check fails, but otherwise continues so that
+all failures appear in the final results. The CARLA client and server versions
+must match, and only one client should control the synchronous world.
+
+### Offline experiments
+
+The offline model does not require CARLA. Run the automated tests with:
+
+```powershell
+python tests/run_tests.py
+```
+
+The test suite contains 203 unit and offline integration tests covering the main components of the system.
+Run the main experiments offline with:
+
+```powershell
+python scripts/run_gap_control.py --offline
+python scripts/run_sensor_experiments.py --offline
+python scripts/run_v2v_experiments.py --offline
+python scripts/run_acc_cacc_comparison.py --offline
+python scripts/run_safety_scenarios.py --offline
+```
+
+### Additional experiments
+
+The following commands run additional experiments using the offline model:
+
+```powershell
+python scripts/compare_gaps.py --offline --quick
+python scripts/run_fuel_proxy.py --offline
+python scripts/run_ablations.py --offline
+python scripts/sweep_string_stability.py --offline
+```
+
+The string-stability sweep evaluates the effect of different feedforward gains.
+
+To compare the normal and compact gaps in CARLA:
+
+```powershell
+python scripts/compare_gaps.py --quick
+```
+
+To calibrate the vehicle's actuator model:
+
+```powershell
+python scripts/calibrate_throttle.py
+```
+
+To regenerate the report figures:
+
+```powershell
+python scripts/make_figures.py
+```
+
+### Generated output
+
+Each experiment creates a folder under `runs/` containing:
+
+```text
+config.yaml
+metadata.json
+telemetry.csv
+events.jsonl
+run.log
+```
+
+These files are generated automatically. The saved configuration
+can be used to repeat a particular experiment.
+
+### Common problems
+
+- If CARLA cannot be imported, install the matching client wheel or use
+  `--offline`.
+- If spawning fails, stop other CARLA clients and restart the simulator.
+- If a run hangs or skips frames, make sure only one client is connected.
+- If figure generation fails, install the optional packages with
+  `pip install -e ".[analysis]"`.
+
+## Results
+
+In the tested disturbance case, CACC reduced spacing-error oscillations compared
+with ACC. The V2V-loss, cut-in, and emergency braking scenarios completed without
+a collision under the normal spacing policy.
+
+A shorter gap was also tested. It worked during normal driving, but failed the
+cut-in test and was therefore not used. The result is included in the main
+report.
+
+These results apply only to the tested CARLA map, vehicle, speeds, and
+controller settings.
+
+## Documentation
+
+The design, experiments, results, and limitations are described in
+[docs/REPORT.md](docs/REPORT.md).
+
+## Project structure
+
+```text
+configs/       controller and scenario settings
+docs/          report and figures
+scripts/       demos and experiment runners
+src/platoon/   project source code
+tests/         unit and integration tests
+calibration/   Vehicle calibration data
 ```

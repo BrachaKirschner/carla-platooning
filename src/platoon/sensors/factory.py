@@ -5,8 +5,14 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from platoon.config.schema import SensorsConfig
-from platoon.core.exceptions import BlueprintNotFoundError
-from platoon.core.measurements import CollisionEvent
+from platoon.core.exceptions import SpawnError
+from platoon.core.measurements import (
+    CollisionEvent,
+    GnssSample,
+    ImuSample,
+    LidarScan,
+    RadarScan,
+)
 from platoon.sensors.collision import CollisionSensor
 from platoon.sensors.gnss import GnssSensor
 from platoon.sensors.imu import ImuSensor
@@ -36,7 +42,6 @@ class SensorSuite:
         self.imu = imu
         self.gnss = gnss
         self.collision = collision
-        self._frame = -1
         self._latest_radar = None
         self._latest_lidar = None
         self._latest_imu = None
@@ -44,43 +49,33 @@ class SensorSuite:
         self._collision_events: List[CollisionEvent] = []
 
     def poll(self, frame: int) -> None:
-        """Drain every sensor's queue for this frame.
-
-        Called once per tick, immediately after ``world.tick()`` and before any
-        estimator runs. Draining centrally, in one place, guarantees every
-        consumer within a tick sees the *same* measurement set -- if each
-        estimator polled independently, two of them could disagree about what
-        the sensors reported for the same frame, which is a race that would be
-        near-impossible to diagnose from telemetry.
-        """
-        self._frame = frame
+        """Drain sensor queues so every consumer sees the same tick data."""
         self._latest_radar = self.radar.poll(frame) if self.radar else None
         self._latest_lidar = self.lidar.poll(frame) if self.lidar else None
         self._latest_imu = self.imu.poll(frame) if self.imu else None
         self._latest_gnss = self.gnss.poll(frame) if self.gnss else None
         if self.collision is not None:
-            # Collisions are events, not a "latest sample" (see
-            # CollisionSensor's docstring: two impacts in one tick are two
-            # facts, not one), so the whole queue is drained and accumulated
-            # rather than polled for only the newest.
+            # Keep every retained impact rather than only the newest one.
             self._collision_events.extend(self.collision.drain_all(frame))
 
-    def radar_scan(self):
-        """Most recent radar scan for the polled frame, or ``None``."""
+    def radar_scan(self) -> Optional[RadarScan]:
+        """Latest radar scan available at the last poll, possibly from an earlier tick."""
         return self._latest_radar
 
-    def lidar_scan(self):
-        """Most recent lidar scan for the polled frame, or ``None``."""
+    def lidar_scan(self) -> Optional[LidarScan]:
+        """Latest lidar scan available at the last poll, possibly from an earlier tick."""
         return self._latest_lidar
 
-    def imu_sample(self):
+    def imu_sample(self) -> Optional[ImuSample]:
+        """Latest IMU sample available at the last poll, possibly from an earlier tick."""
         return self._latest_imu
 
-    def gnss_sample(self):
+    def gnss_sample(self) -> Optional[GnssSample]:
+        """Latest GNSS fix available at the last poll, possibly from an earlier tick."""
         return self._latest_gnss
 
     def collision_events(self) -> List[CollisionEvent]:
-        """Every collision recorded on this vehicle so far, oldest first."""
+        """Retained collision events in callback arrival order."""
         return list(self._collision_events)
 
     def collided(self) -> bool:
@@ -98,10 +93,12 @@ class SensorSuite:
         }
 
     def report(self) -> Dict[str, Any]:
-        """Delivery statistics, archived in the run metadata.
+        """Return callback and buffer-overflow counts for each sensor.
 
-        A sensor that dropped frames produced a different measurement stream
-        from one that did not, so the counts belong with the results.
+        ``received`` counts accepted callbacks and ``dropped`` counts payloads
+        evicted from a full queue. These are not counts of simulation frames
+        with a usable reading. Dropped collision payloads are also absent from
+        :meth:`collision_events`.
         """
         return {
             name: {"received": sensor.received, "dropped": sensor.dropped}
@@ -109,25 +106,40 @@ class SensorSuite:
         }
 
     def destroy(self) -> None:
+        """Stop and destroy every sensor in the suite."""
         for sensor in self.all().values():
             sensor.destroy()
 
 
-def _spawn(world: Any, blueprint: Any, transform: Any, parent: Any) -> Any:
-    actor = world.spawn_actor(blueprint, transform, attach_to=parent)
-    if actor is None:  # pragma: no cover - defensive
-        raise BlueprintNotFoundError(f"could not spawn {blueprint.id}")
+def _spawn(
+    world: Any,
+    registry: Any,
+    blueprint: Any,
+    transform: Any,
+    parent: Any,
+    label: str,
+) -> Any:
+    """Spawn a sensor and transfer ownership to the actor registry."""
+    try:
+        actor = world.spawn_actor(blueprint, transform, attach_to=parent)
+    except RuntimeError as exc:
+        raise SpawnError(f"could not spawn {label} ({blueprint.id}): {exc}") from exc
+    if actor is None:  # pragma: no cover - CARLA's spawn_actor normally raises
+        raise SpawnError(f"could not spawn {label} ({blueprint.id})")
+    try:
+        registry.register_sensor(actor, label=label)
+    except BaseException:
+        # Registration did not take ownership, so this actor must be removed here.
+        try:
+            actor.destroy()
+        except Exception as exc:  # pragma: no cover - teardown robustness
+            _log.warning("could not destroy unregistered sensor %s: %s", label, exc)
+        raise
     return actor
 
 
 def _apply_noise_seed(blueprint, seed: int) -> None:
-    """Seed a sensor blueprint's noise stream.
-
-    Sensor noise must depend on the run's seed as well as the vehicle, or every
-    repetition of an experiment draws an identical noise sequence and the
-    repetitions measure nothing but the deterministic part of the system. This
-    was caught by a Phase 6 ablation reporting a +/-0.000 confidence interval.
-    """
+    """Seed the blueprint's noise stream when CARLA supports it."""
     if blueprint.has_attribute("noise_seed"):
         blueprint.set_attribute("noise_seed", str(int(seed) % (2**31)))
 
@@ -145,47 +157,49 @@ def attach_sensors(
     suite = SensorSuite()
 
     if config.radar.enabled:
+        label = f"{vehicle.name}:radar"
         transform = carla.Transform(
             carla.Location(*config.radar.location),
             carla.Rotation(pitch=config.radar.rotation_pitch_deg),
         )
         blueprint = RadarSensor.build_blueprint(library, config.radar)
         _apply_noise_seed(blueprint, noise_seed)
-        actor = _spawn(world, blueprint, transform, vehicle.actor)
-        registry.register_sensor(actor, label=f"{vehicle.name}:radar")
-        suite.radar = RadarSensor(actor, name=f"{vehicle.name}:radar")
+        actor = _spawn(world, registry, blueprint, transform, vehicle.actor, label)
+        suite.radar = RadarSensor(actor, name=label)
 
     if config.lidar.enabled:
+        label = f"{vehicle.name}:lidar"
         transform = carla.Transform(carla.Location(*config.lidar.location))
         blueprint = LidarSensor.build_blueprint(library, config.lidar)
         _apply_noise_seed(blueprint, noise_seed)
-        actor = _spawn(world, blueprint, transform, vehicle.actor)
-        registry.register_sensor(actor, label=f"{vehicle.name}:lidar")
-        suite.lidar = LidarSensor(actor, name=f"{vehicle.name}:lidar")
+        actor = _spawn(world, registry, blueprint, transform, vehicle.actor, label)
+        suite.lidar = LidarSensor(actor, name=label)
 
     if config.imu.enabled:
+        label = f"{vehicle.name}:imu"
+        blueprint = ImuSensor.build_blueprint(library, config.imu)
+        _apply_noise_seed(blueprint, noise_seed)
         actor = _spawn(
-            world, ImuSensor.build_blueprint(library, config.imu),
-            carla.Transform(), vehicle.actor,
+            world, registry, blueprint, carla.Transform(), vehicle.actor, label,
         )
-        registry.register_sensor(actor, label=f"{vehicle.name}:imu")
-        suite.imu = ImuSensor(actor, name=f"{vehicle.name}:imu")
+        suite.imu = ImuSensor(actor, name=label)
 
     if config.gnss.enabled:
+        label = f"{vehicle.name}:gnss"
+        blueprint = GnssSensor.build_blueprint(library, config.gnss)
+        _apply_noise_seed(blueprint, noise_seed)
         actor = _spawn(
-            world, GnssSensor.build_blueprint(library, config.gnss),
-            carla.Transform(), vehicle.actor,
+            world, registry, blueprint, carla.Transform(), vehicle.actor, label,
         )
-        registry.register_sensor(actor, label=f"{vehicle.name}:gnss")
-        suite.gnss = GnssSensor(actor, name=f"{vehicle.name}:gnss")
+        suite.gnss = GnssSensor(actor, name=label)
 
     if config.collision:
+        label = f"{vehicle.name}:collision"
         actor = _spawn(
-            world, CollisionSensor.build_blueprint(library),
-            carla.Transform(), vehicle.actor,
+            world, registry, CollisionSensor.build_blueprint(library),
+            carla.Transform(), vehicle.actor, label,
         )
-        registry.register_sensor(actor, label=f"{vehicle.name}:collision")
-        suite.collision = CollisionSensor(actor, name=f"{vehicle.name}:collision")
+        suite.collision = CollisionSensor(actor, name=label)
 
     _log.info("%s: attached sensors %s", vehicle.name, sorted(suite.all()))
     return suite
