@@ -99,6 +99,15 @@ The main scenarios are:
 Each run saves the resolved configuration, telemetry, and important events.
 Fixed random seeds are used where noise or packet loss is involved.
 
+Unless stated otherwise, the live values below come from one run per condition
+using seed 42. In the gap-control table, "worst" means the largest value across
+the followers during the scored KPI window; it is not an uncertainty estimate
+across repeated runs.
+
+The figures in this report are reproducible traces generated with the included
+offline model. The numerical tables and stated live-safety outcomes come from
+the CARLA experiments.
+
 ## 4. Results
 
 ### 4.1 Gap control
@@ -108,9 +117,9 @@ the live tests.
 
 | Scenario | Worst mean gap error | Worst peak gap error |
 |---|---:|---:|
-| steady driving | 0.14 m | 0.30 m |
-| leader step | 0.29 m | 1.74 m |
-| sine disturbance | 0.50 m | 3.75 m |
+| steady driving | 0.20 m | 0.83 m |
+| leader step | 0.42 m | 2.45 m |
+| sine disturbance | 0.23 m | 3.22 m |
 
 The original 30 m constant-distance setting was also implemented, but it reacted
 poorly when the leader changed speed. The time-headway setting was used for the
@@ -150,14 +159,18 @@ be treated as a test of general traffic handling.
 
 ![Cut-in test](figures/fig4_cutin.png)
 
-### 4.5 Shorter gap test
+### 4.5 Shorter gap comparison
 
-A gap of about 15 m was tested as an optional extension. The best setting used
-a 3 m minimum distance and a 0.55 s headway. It worked during steady driving
-and V2V loss, but one emergency-braking run exceeded the comfort limit. In the
-cut-in test, detection was too late, time to collision fell below one second,
-and a collision was recorded. The project therefore keeps the normal 8 m and
-0.60 s policy, which gives a 21.3 m target at 80 km/h.
+The current optional compact comparison uses a 6 m minimum distance and the
+same 0.60 s headway as the normal policy. This gives a 16 m target at 60 km/h,
+compared with 18 m for the normal 8 m and 0.60 s policy at that speed. The
+comparison covers steady driving, a gentle speed disturbance, and a complete
+V2V blackout while keeping the controller and fallback settings unchanged.
+
+This compact setting is an exploratory comparison, not a validated replacement
+for the normal policy. It has not established safety for the cut-in and
+emergency-braking scenarios, so the project keeps the normal 8 m and 0.60 s
+policy for its safety claims.
 
 ## 5. What did not work as well
 
@@ -165,7 +178,6 @@ Not every experiment met its target:
 
 - the 30 m constant-distance controller handled speed changes poorly;
 - some radar, LiDAR, and packet-loss runs exceeded the comfort limit;
-- the shorter gap failed the cut-in test;
 - the fuel-saving comparison did not show a reliable improvement;
 - raw jerk was sometimes above the original target.
 

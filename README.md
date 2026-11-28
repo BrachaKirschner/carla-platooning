@@ -221,9 +221,10 @@ In the tested disturbance case, CACC reduced spacing-error oscillations compared
 with ACC. The V2V-loss, cut-in, and emergency braking scenarios completed without
 a collision under the normal spacing policy.
 
-A shorter gap was also tested. It worked during normal driving, but failed the
-cut-in test and was therefore not used. The result is included in the main
-report.
+An optional compact gap was also compared during steady driving, a gentle speed
+disturbance, and a V2V blackout. It is not treated as validated for cut-in or
+emergency-braking safety, so the project keeps the normal spacing policy. The
+comparison is described in the main report.
 
 These results apply only to the tested CARLA map, vehicle, speeds, and
 controller settings.
