@@ -2,6 +2,8 @@
 
 **Author:** Bracha Kirschner
 
+**Repository:** [github.com/BrachaKirschner/carla-platooning](https://github.com/BrachaKirschner/carla-platooning)
+
 ## 1. Project overview
 
 This project controls one leader truck and up to four follower trucks in CARLA.

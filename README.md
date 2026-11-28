@@ -2,6 +2,8 @@
 
 **Author:** Bracha Kirschner
 
+**Repository:** [github.com/BrachaKirschner/carla-platooning](https://github.com/BrachaKirschner/carla-platooning)
+
 This project simulates a platoon of trucks in CARLA. One truck leads and up
 to four followers use radar measurements and simulated vehicle-to-vehicle (V2V) messages.
 LiDAR is also implemented as an alternative sensor.

@@ -15,6 +15,9 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
+[project.urls]
+Repository = "https://github.com/BrachaKirschner/carla-platooning"
+
 [project.optional-dependencies]
 # Parquet telemetry for batch experiments, plus analysis tooling.
 analysis = ["pandas>=2.0", "pyarrow>=14.0", "scipy>=1.10", "matplotlib>=3.7"]
