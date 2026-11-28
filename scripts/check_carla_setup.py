@@ -23,26 +23,46 @@ GREEN, RED, YELLOW, BOLD, DIM, RESET = (
 
 
 class Report:
-    """Collects and prints pass/fail criteria."""
+    """Collect and print correctness checks and performance warnings."""
 
     def __init__(self) -> None:
-        self._results: List[Tuple[str, bool, str]] = []
+        self._results: List[Tuple[str, str, str]] = []
+
+    def _record(self, name: str, status: str, detail: str = "") -> bool:
+        self._results.append((name, status, detail))
+        colours = {"PASS": GREEN, "WARN": YELLOW, "FAIL": RED}
+        mark = f"{colours[status]}{status}{RESET}"
+        print(f"  [{mark}] {name}" + (f"  {DIM}{detail}{RESET}" if detail else ""))
+        return status == "PASS"
 
     def check(self, name: str, passed: bool, detail: str = "") -> bool:
-        self._results.append((name, passed, detail))
-        mark = f"{GREEN}PASS{RESET}" if passed else f"{RED}FAIL{RESET}"
-        print(f"  [{mark}] {name}" + (f"  {DIM}{detail}{RESET}" if detail else ""))
-        return passed
+        """Record a simulation/infrastructure correctness criterion."""
+        return self._record(name, "PASS" if passed else "FAIL", detail)
+
+    def performance(
+        self, name: str, passed: bool, detail: str = "", *, strict: bool = False
+    ) -> bool:
+        """Record hardware-dependent real-time performance separately."""
+        status = "PASS" if passed else ("FAIL" if strict else "WARN")
+        return self._record(name, status, detail)
 
     @property
     def all_passed(self) -> bool:
-        return all(passed for _n, passed, _d in self._results)
+        return all(status != "FAIL" for _name, status, _detail in self._results)
 
     def summary(self) -> str:
-        passed = sum(1 for _n, ok, _d in self._results if ok)
+        passed = sum(1 for _name, status, _detail in self._results if status == "PASS")
+        warnings = sum(1 for _name, status, _detail in self._results if status == "WARN")
+        failures = sum(1 for _name, status, _detail in self._results if status == "FAIL")
         total = len(self._results)
-        colour = GREEN if passed == total else RED
-        return f"{colour}{BOLD}{passed}/{total} criteria passed{RESET}"
+        colour = RED if failures else (YELLOW if warnings else GREEN)
+        warning_label = "warning" if warnings == 1 else "warnings"
+        failure_label = "failure" if failures == 1 else "failures"
+        return (
+            f"{colour}{BOLD}{passed} passed, {warnings} {warning_label}, "
+            f"{failures} {failure_label} "
+            f"({total} checks){RESET}"
+        )
 
 
 def _run_once(
@@ -180,6 +200,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--no-determinism-check", action="store_true",
         help="skip the second identical run used to verify determinism",
     )
+    parser.add_argument(
+        "--strict-realtime", action="store_true",
+        help="fail when p95 per-tick compute time exceeds the 50 ms real-time budget",
+    )
     args = parser.parse_args(argv)
 
     print(f"\n{BOLD}CARLA setup check{RESET}  "
@@ -309,11 +333,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     profiling = metadata.get("profiling", {}).get("tick_total", {})
     rtf = profiling.get("real_time_factor_p95")
     if rtf is not None:
-        report.check(
+        report.performance(
             "per-tick compute fits the timestep budget",
             rtf < 1.0,
             f"p95 real-time factor = {rtf:.3f} ({profiling.get('p95_ms', 0):.2f} ms "
             f"of {config.simulation.fixed_delta_seconds * 1000:.0f} ms)",
+            strict=args.strict_realtime,
         )
 
     # 8. Determinism, verified rather than assumed.

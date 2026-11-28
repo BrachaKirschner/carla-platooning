@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 import time
@@ -134,16 +135,19 @@ CASES = (
 )
 
 
-def _command(case: LiveCase) -> list[str]:
-    return [
+def _command(case: LiveCase, strict_realtime: bool = False) -> list[str]:
+    command = [
         str(_python_executable()),
         str(ROOT / "scripts" / case.script),
         *case.arguments,
     ]
+    if strict_realtime and case.script == "check_carla_setup.py":
+        command.append("--strict-realtime")
+    return command
 
 
-def _run(case: LiveCase) -> CaseResult:
-    command = _command(case)
+def _run(case: LiveCase, strict_realtime: bool = False) -> CaseResult:
+    command = _command(case, strict_realtime)
     print(f"\n{'=' * 72}\n{case.name}\n{'=' * 72}")
     if not case.required:
         print(
@@ -152,8 +156,22 @@ def _run(case: LiveCase) -> CaseResult:
         )
     print(subprocess.list2cmdline(command), flush=True)
     started = time.perf_counter()
+    realtime_warning = False
     try:
-        completed = subprocess.run(command, cwd=ROOT, check=False)
+        if case.script == "check_carla_setup.py":
+            completed = subprocess.run(
+                command,
+                cwd=ROOT,
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            output = completed.stdout or ""
+            print(output, end="", flush=True)
+            realtime_warning = "WARN" in output and "per-tick compute" in output
+        else:
+            completed = subprocess.run(command, cwd=ROOT, check=False)
         exit_code = completed.returncode
     except OSError as exc:
         print(f"Could not start the experiment: {exc}")
@@ -161,7 +179,7 @@ def _run(case: LiveCase) -> CaseResult:
     elapsed = time.perf_counter() - started
 
     if exit_code == 0:
-        status = "PASS"
+        status = "WARN" if realtime_warning else "PASS"
     elif exit_code == 1 and not case.required:
         status = "FINDING"
     else:
@@ -179,7 +197,20 @@ def _print_summary(results: list[CaseResult]) -> None:
         )
 
     failed = [result.case.name for result in results if result.status == "FAIL"]
+    warnings = [result.case.name for result in results if result.status == "WARN"]
     findings = [result.case.name for result in results if result.status == "FINDING"]
+    passed = sum(result.status == "PASS" for result in results)
+    warning_label = "warning" if len(warnings) == 1 else "warnings"
+    finding_label = "finding" if len(findings) == 1 else "findings"
+    failure_label = "failure" if len(failed) == 1 else "failures"
+    print(
+        f"\nSummary: {passed} passed, {len(warnings)} {warning_label}, "
+        f"{len(findings)} {finding_label}, {len(failed)} {failure_label}."
+    )
+    if warnings:
+        print("\nWarnings (non-fatal):")
+        for name in warnings:
+            print(f"- {name}")
     if findings:
         print("\nComparison cases that did not meet their target:")
         for name in findings:
@@ -192,14 +223,22 @@ def _print_summary(results: list[CaseResult]) -> None:
         print("\nAll required live experiments passed.")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--strict-realtime",
+        action="store_true",
+        help="make the CARLA setup check's 50 ms p95 real-time budget fatal",
+    )
+    args = parser.parse_args(argv)
+
     print("Live CARLA experiment runner")
     print("CARLA must already be running in Town04 with a matching Python client.")
     print(f"Python environment: {_python_executable()}")
 
     results: list[CaseResult] = []
     for index, case in enumerate(CASES):
-        result = _run(case)
+        result = _run(case, strict_realtime=args.strict_realtime)
         results.append(result)
         if index == 0 and result.status == "FAIL":
             print("\nThe CARLA connection check failed; remaining experiments were not run.")

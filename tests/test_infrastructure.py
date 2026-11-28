@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import math
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 from conftest import *  # noqa: F401,F403
 
@@ -10,6 +14,16 @@ from platoon.core.exceptions import DeterminismError
 from platoon.simulation.clock import SimClock
 from platoon.utils.seeding import SeedManager, derive_seed
 from platoon.utils.timing import TickProfiler
+
+
+def _load_script(module_name: str):
+    script = Path(__file__).resolve().parents[1] / "scripts" / f"{module_name}.py"
+    spec = importlib.util.spec_from_file_location(module_name, script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _raises(exc_type, fn, *args, **kwargs) -> bool:
@@ -121,4 +135,84 @@ def test_profiler_reports_sections_and_real_time_factor():
     # A trivial workload must be far inside a 50 ms budget.
     assert profiler.stats("tick_total").real_time_factor(0.05) < 1.0
     assert "real_time_factor_p95" in profiler.summary(0.05)["tick_total"]
+
+
+def test_realtime_overrun_is_a_nonfatal_warning_by_default(capsys):
+    setup = _load_script("check_carla_setup")
+    report = setup.Report()
+
+    report.check("simulation correctness", True)
+    report.performance("per-tick compute", False, "50.59 ms of 50 ms")
+
+    assert report.all_passed
+    assert "1 passed, 1 warning, 0 failures" in report.summary()
+    assert "WARN" in capsys.readouterr().out
+
+
+def test_strict_realtime_makes_the_same_overrun_fatal(capsys):
+    setup = _load_script("check_carla_setup")
+    report = setup.Report()
+
+    report.performance("per-tick compute", False, strict=True)
+
+    assert not report.all_passed
+    assert "0 warnings, 1 failure" in report.summary()
+    assert "FAIL" in capsys.readouterr().out
+
+
+def test_reproduction_runner_reports_warning_and_continues(monkeypatch, capsys):
+    reproduce = _load_script("reproduce_results")
+    connection = reproduce.LiveCase("connection", "check_carla_setup.py")
+    experiment = reproduce.LiveCase("experiment", "experiment.py")
+    monkeypatch.setattr(reproduce, "CASES", (connection, experiment))
+    calls = []
+
+    def run_case(case, strict_realtime=False):
+        calls.append((case.name, strict_realtime))
+        status = "WARN" if case is connection else "PASS"
+        return reproduce.CaseResult(case, status, 0, 0.1)
+
+    monkeypatch.setattr(reproduce, "_run", run_case)
+
+    assert reproduce.main([]) == 0
+    assert [name for name, _strict in calls] == ["connection", "experiment"]
+    output = capsys.readouterr().out
+    assert "Warnings (non-fatal)" in output
+    assert "Summary: 1 passed, 1 warning, 0 findings, 0 failures." in output
+
+
+def test_reproduction_runner_detects_warning_and_forwards_strict_realtime(
+    monkeypatch, capsys
+):
+    reproduce = _load_script("reproduce_results")
+    case = reproduce.LiveCase("connection", "check_carla_setup.py")
+    completed = SimpleNamespace(
+        returncode=0,
+        stdout="  [WARN] per-tick compute fits the timestep budget\n",
+    )
+    monkeypatch.setattr(reproduce.subprocess, "run", lambda *args, **kwargs: completed)
+
+    result = reproduce._run(case)
+
+    assert result.status == "WARN"
+    assert "--strict-realtime" in reproduce._command(case, strict_realtime=True)
+    assert "WARN" in capsys.readouterr().out
+
+
+def test_reproduction_runner_keeps_infrastructure_failure_fatal(monkeypatch, capsys):
+    reproduce = _load_script("reproduce_results")
+    connection = reproduce.LiveCase("connection", "check_carla_setup.py")
+    experiment = reproduce.LiveCase("not reached", "experiment.py")
+    monkeypatch.setattr(reproduce, "CASES", (connection, experiment))
+    calls = []
+
+    def fail_connection(case, strict_realtime=False):
+        calls.append(case.name)
+        return reproduce.CaseResult(case, "FAIL", 1, 0.1)
+
+    monkeypatch.setattr(reproduce, "_run", fail_connection)
+
+    assert reproduce.main([]) == 1
+    assert calls == ["connection"]
+    assert "remaining experiments were not run" in capsys.readouterr().out
 

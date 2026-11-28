@@ -56,11 +56,10 @@ Or on Linux and macOS:
 source .venv/bin/activate
 ```
 
-Then install the project:
+Then install the project with its analysis and test dependencies:
 
 ```text
-python -m pip install -e .
-python -m pip install -e ".[analysis]"
+python -m pip install -e ".[analysis,dev]"
 ```
 
 For live simulation, install the CARLA Python wheel supplied with the CARLA
@@ -138,6 +137,10 @@ stops if the initial connection check fails, but otherwise continues so that
 all failures appear in the final results. The CARLA client and server versions
 must match, and only one client should control the synchronous world.
 
+The setup check reports timing performance against the 50 ms real-time budget.
+Timing overruns produce a warning by default. Use `--strict-realtime` with either
+`check_carla_setup.py` or `reproduce_results.py` to enforce the budget.
+
 ### Offline experiments
 
 The offline model does not require CARLA. Run the automated tests with:
@@ -146,7 +149,7 @@ The offline model does not require CARLA. Run the automated tests with:
 python tests/run_tests.py
 ```
 
-The test suite contains 203 unit and offline integration tests covering the main components of the system.
+The test suite contains 208 unit and offline integration tests covering the main components of the system.
 Run the main experiments offline with:
 
 ```powershell
